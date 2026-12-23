@@ -1,2 +1,10 @@
 import { defineConfig } from 'vitest/config';
-export default defineConfig({ test: { include: ['tests/{unit,contract}/**/*.test.ts'], testTimeout: 30_000, hookTimeout: 60_000 } });
+export default defineConfig({
+  test: {
+    include: ['tests/{unit,contract}/**/*.test.ts'],
+    testTimeout: 30_000,
+    hookTimeout: 60_000,
+    // Each worker holds its own in-memory Postgres; more than this swaps on a 16 GB laptop.
+    maxWorkers: 3,
+  },
+});
