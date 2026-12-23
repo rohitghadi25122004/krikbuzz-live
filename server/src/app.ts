@@ -119,7 +119,7 @@ export async function createApp(
   await seedMatches(db, config);
 
   const auth = await createAuth({ db, config });
-  const hub = createHub({ repo, bus });
+  const hub = createHub({ repo, bus, config });
   const runner = createRunner({ db, repo, bus, config });
   // AI calls are only worth spending while someone is connected.
   const isWatched = (id: string): boolean => hub.online(id) > 0;

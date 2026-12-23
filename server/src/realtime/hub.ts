@@ -3,19 +3,26 @@ import type { Duplex } from 'node:stream';
 import { WebSocketServer } from 'ws';
 import type { WebSocket } from 'ws';
 import type { ServerMessage } from '../../../shared/protocol.ts';
-import type { Bus, Hub, Repo } from '../types.ts';
+import { clientKeyFrom } from '../services/client-ip.ts';
+import type { Bus, Config, Hub, Repo } from '../types.ts';
 
 export interface HubOptions {
   repo: Pick<Repo, 'getMatch' | 'ballsSince'>;
   bus: Bus;
+  /** Needed to tell client addresses apart behind a proxy. Without it sockets per address are not limited. */
+  config?: Pick<Config, 'trustedHops'>;
+  maxSocketsPerAddress?: number;
   /** How often to look in the DB for balls the bus did not deliver. 0 = never. Default: 2000 on a Redis bus, else 0. */
   dbPollMs?: number;
   pingMs?: number;
   presenceMs?: number;
   /** A live client with more unsent bytes than this is dropped; it reconnects with `since`. */
   maxBufferedBytes?: number;
-  /** A replaying client that takes nothing for this long is dropped. */
+  /** Balls read, and held in memory, at a time while a client catches up. */
+  pageSize?: number;
+  /** A replay may wait this long in total for a slow client, plus `replayPageMs` for every page it has taken. */
   replayStallMs?: number;
+  replayPageMs?: number;
 }
 
 /** One serialised message; seq is set for balls only. */
@@ -24,6 +31,8 @@ interface Client {
   ws: WebSocket; room: Room; since: number | null; lastSent: number; alive: boolean;
   /** Not null while catching up from the DB: live messages wait here so order is kept. */
   waiting: Line[] | null;
+  /** How much longer (ms) the current catch-up may wait for this client to read. */
+  patience: number;
 }
 interface Room { matchId: string; clients: Set<Client>; presenceDirty: boolean; presenceTimer: NodeJS.Timeout | null }
 
@@ -33,25 +42,27 @@ const MAX_WAITING = 5000;
 const encode = (msg: ServerMessage): Line => ({ seq: msg.type === 'ball' ? msg.seq : null, data: Buffer.from(JSON.stringify(msg)) });
 
 /**
- * Lets clients that catch up at the same time share one DB read. Callers may only join a read that has
- * NOT started: a running one may have missed a ball that was published before the caller registered.
+ * Lets clients that catch up from the same seq at the same time share one DB read. Callers may only join a
+ * read that has NOT started: a running one may have missed a ball that was published before the caller
+ * registered. Different seqs never share: a page read from further back can end before the caller's own
+ * position, which would look as if nothing was missed.
  */
 function shareReads<R>(run: (matchId: string, since: number) => Promise<R>) {
   const running = new Map<string, Promise<unknown>>();
-  const queued = new Map<string, { since: number; result: Promise<R> }>();
+  const queued = new Map<string, Promise<R>>();
   return (matchId: string, since: number): Promise<R> => {
-    const open = queued.get(matchId);
-    if (open) { open.since = Math.min(open.since, since); return open.result; }
-    const before = running.get(matchId) ?? Promise.resolve();
-    const entry = { since } as { since: number; result: Promise<R> };
-    entry.result = before.catch(() => {}).then(async () => {
-      queued.delete(matchId);
-      running.set(matchId, entry.result);
-      try { return await run(matchId, entry.since); }
-      finally { if (running.get(matchId) === entry.result) running.delete(matchId); }
+    const key = `${since}:${matchId}`;
+    const open = queued.get(key);
+    if (open) return open;
+    const before = running.get(key) ?? Promise.resolve();
+    const result: Promise<R> = before.catch(() => {}).then(async () => {
+      queued.delete(key);
+      running.set(key, result);
+      try { return await run(matchId, since); }
+      finally { if (running.get(key) === result) running.delete(key); }
     });
-    queued.set(matchId, entry);
-    return entry.result;
+    queued.set(key, result);
+    return result;
   };
 }
 
@@ -61,15 +72,19 @@ export function createHub(options: HubOptions): Hub {
   const pingMs = options.pingMs ?? 25_000;
   const presenceMs = options.presenceMs ?? 2000;
   const maxBufferedBytes = options.maxBufferedBytes ?? 1024 * 1024;
+  const pageSize = options.pageSize ?? 500;
   const replayStallMs = options.replayStallMs ?? 30_000;
+  const replayPageMs = options.replayPageMs ?? 2000;
+  const maxSocketsPerAddress = options.maxSocketsPerAddress ?? 200;
 
   const wss = new WebSocketServer({ noServer: true, clientTracking: true, perMessageDeflate: false, maxPayload: 1024 });
   const rooms = new Map<string, Room>();
+  const socketsPerAddress = new Map<string, number>();
   const attached: { server: Server; onUpgrade: (req: IncomingMessage, socket: Duplex, head: Buffer) => void }[] = [];
   let closed = false;
 
   const readMatch = shareReads((matchId) => repo.getMatch(matchId));
-  const readBalls = shareReads(async (matchId, since) => (await repo.ballsSince(matchId, since)).map(encode));
+  const readBalls = shareReads(async (matchId, since) => (await repo.ballsSince(matchId, since, pageSize)).map(encode));
 
   const isOpen = (c: Client) => c.room.clients.has(c) && c.ws.readyState === c.ws.OPEN;
 
@@ -82,7 +97,13 @@ export function createHub(options: HubOptions): Hub {
     } else presenceChanged(c.room);
   }
   function drop(c: Client) { remove(c); c.ws.terminate(); }
-  function reject(c: Client, code: number, reason: string) { remove(c); c.ws.close(code, reason); }
+  function refuse(ws: WebSocket, code: number, reason: string) {
+    ws.close(code, reason);
+    // A client that never answers the close must not keep its socket.
+    const timer = setTimeout(() => ws.terminate(), 2000);
+    ws.once('close', () => clearTimeout(timer));
+  }
+  function reject(c: Client, code: number, reason: string) { remove(c); refuse(c.ws, code, reason); }
 
   function write(c: Client, line: Line, done?: () => void) {
     if (line.seq !== null) c.lastSent = line.seq;
@@ -92,22 +113,32 @@ export function createHub(options: HubOptions): Hub {
   /** Resolves once the socket has taken this message, so a big replay never piles up in memory. */
   function writeAndDrain(c: Client, line: Line): Promise<void> {
     return new Promise((resolve) => {
-      const timer = setTimeout(() => { drop(c); resolve(); }, replayStallMs);
-      const done = () => { clearTimeout(timer); c.ws.off('close', done); resolve(); };
+      const started = performance.now();
+      const timer = setTimeout(() => { drop(c); resolve(); }, c.patience);
+      const done = () => {
+        clearTimeout(timer);
+        c.ws.off('close', done);
+        // Only time spent on the client counts, so a slow DB never costs anyone the connection.
+        c.patience = Math.max(0, c.patience - (performance.now() - started));
+        resolve();
+      };
       c.ws.once('close', done);
       write(c, line, done);
     });
   }
 
+  /** Sends every stored ball after the client's position, a page at a time, and returns how many there were. */
   async function sendMissed(c: Client): Promise<number> {
-    const lines = await readBalls(c.room.matchId, c.lastSent);
-    let sent = 0;
-    for (const line of lines) {
-      if (line.seq! <= c.lastSent) continue;
+    for (let sent = 0; ; c.patience += replayPageMs) {
+      const lines = await readBalls(c.room.matchId, c.lastSent);
+      if (lines.length === 0) return sent;
+      for (const line of lines) {
+        if (!isOpen(c)) return sent;
+        if (++sent % REPLAY_CHUNK === 0) await writeAndDrain(c, line); else write(c, line);
+      }
+      // After a drop, reading on would only load the DB.
       if (!isOpen(c)) return sent;
-      if (++sent % REPLAY_CHUNK === 0) await writeAndDrain(c, line); else write(c, line);
     }
-    return sent;
   }
 
   /** Sends what waited, in order, and goes live. Returns false if a ball is missing before one of them. */
@@ -128,6 +159,7 @@ export function createHub(options: HubOptions): Hub {
   }
 
   async function catchUp(c: Client, joining: boolean) {
+    c.patience = replayStallMs;
     try {
       if (joining) {
         const match = await readMatch(c.room.matchId, 0);
@@ -194,18 +226,32 @@ export function createHub(options: HubOptions): Hub {
     broadcast(room, { type: 'presence', matchId: room.matchId, online: room.clients.size });
   }
 
+  /** Counts the socket until it closes. */
+  function overLimit(ws: WebSocket, req: IncomingMessage): boolean {
+    if (!options.config) return false;
+    const address = clientKeyFrom(req.socket.remoteAddress, req.headers['x-forwarded-for']?.toString(), options.config.trustedHops);
+    const open = (socketsPerAddress.get(address) ?? 0) + 1;
+    socketsPerAddress.set(address, open);
+    ws.once('close', () => {
+      const left = socketsPerAddress.get(address)! - 1;
+      if (left > 0) socketsPerAddress.set(address, left); else socketsPerAddress.delete(address);
+    });
+    return open > maxSocketsPerAddress;
+  }
+
   function onConnection(ws: WebSocket, req: IncomingMessage) {
     ws.on('error', () => {}); // 'close' always follows; without a listener the process would crash
     const params = new URL(req.url ?? '/', 'http://localhost').searchParams;
     const matchId = params.get('matchId');
     const since = params.get('since');
-    if (!matchId) return ws.close(4400, 'matchId is required');
-    if (since !== null && !/^\d{1,9}$/.test(since)) return ws.close(4400, 'since must be a whole number, 0 or more');
+    if (overLimit(ws, req)) return refuse(ws, 4429, 'Too many connections from this address');
+    if (!matchId) return refuse(ws, 4400, 'matchId is required');
+    if (since !== null && !/^\d{1,9}$/.test(since)) return refuse(ws, 4400, 'since must be a whole number, 0 or more');
 
     let room = rooms.get(matchId);
     if (!room) rooms.set(matchId, room = { matchId, clients: new Set(), presenceDirty: false, presenceTimer: null });
     // Registered as waiting BEFORE any DB read, so no ball can fall between the read and going live.
-    const client: Client = { ws, room, since: since === null ? null : Number(since), lastSent: 0, alive: true, waiting: [] };
+    const client: Client = { ws, room, since: since === null ? null : Number(since), lastSent: 0, alive: true, waiting: [], patience: 0 };
     room.clients.add(client);
     ws.on('close', () => remove(client));
     ws.on('pong', () => { client.alive = true; });

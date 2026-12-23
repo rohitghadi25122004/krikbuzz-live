@@ -28,10 +28,11 @@ export function createRepo(db: Db): Repo {
       }));
     },
 
-    async ballsSince(matchId, since) {
+    async ballsSince(matchId, since, limit) {
+      // LIMIT NULL means no limit.
       const rows = await db.query<BallRow>(
-        'SELECT payload, commentary, commentary_source FROM balls WHERE match_id = $1 AND seq > $2 ORDER BY seq',
-        [matchId, since]);
+        'SELECT payload, commentary, commentary_source FROM balls WHERE match_id = $1 AND seq > $2 ORDER BY seq LIMIT $3::int',
+        [matchId, since, limit ?? null]);
       return rows.map(toBall);
     },
 

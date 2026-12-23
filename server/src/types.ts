@@ -9,7 +9,8 @@ export interface Config {
   port: number; databaseUrl: string | null; /** PGlite dir, or 'memory://' */ dataDir: string; redisUrl: string | null;
   jwtSecret: string | null; adminEmail: string | null; adminPassword: string | null;
   ballIntervalMs: number; oversPerInnings: number; /** Old demo games kept before pruning. */ keepGames: number;
-  llmProviders: LlmProviderConfig[]; vapidSubject: string; instanceId: string; trustProxy: boolean; webDist: string;
+  llmProviders: LlmProviderConfig[]; vapidSubject: string; instanceId: string; webDist: string;
+  /** Reverse proxies in front of this server; 0 = X-Forwarded-For is ignored. */ trustedHops: number;
   /** false in tests that drive the runner by hand. */ autoStart: boolean;
 }
 
@@ -25,7 +26,7 @@ export interface Repo {
   getMatch(id: string): Promise<MatchRow | null>;
   listMatches(): Promise<MatchSummary[]>;
   /** Balls with seq > since, ascending, all of them; commentary columns merged into the payload. */
-  ballsSince(matchId: string, since: number): Promise<Ball[]>;
+  ballsSince(matchId: string, since: number, /** Only the first `limit` of them. */ limit?: number): Promise<Ball[]>;
   /** Balls of one game, ascending. */
   ballsOfGame(matchId: string, game: number): Promise<Ball[]>;
   /** Current game reduced from stored balls. */
@@ -62,7 +63,9 @@ export interface Runner {
 }
 
 /** ai/llm.ts: createLlm(config.llmProviders): Llm. OpenAI-compatible chat completions; tries providers in order. */
-export interface Llm { readonly enabled: boolean; /** Rejects on timeout / all providers failing / disabled. */ complete(o: { system: string; user: string; json?: boolean; maxTokens?: number; temperature?: number; timeoutMs?: number }): Promise<string> }
+/** Who a call is for: each purpose has its own share of the call budget. Default 'ask', the smallest one open to the public. */
+export type LlmPurpose = 'commentary' | 'moderation' | 'ask' | 'summary';
+export interface Llm { readonly enabled: boolean; /** Rejects on timeout / all providers failing / disabled. */ complete(o: { system: string; user: string; json?: boolean; maxTokens?: number; temperature?: number; timeoutMs?: number; purpose?: LlmPurpose }): Promise<string> }
 /** ai/commentary.ts: createCommentator({llm, repo, bus}): Commentator */
 export interface Commentator { onBall(ball: Ball): void; close(): Promise<void> }
 /** ai/moderation.ts: createModerator({llm}): Moderator */

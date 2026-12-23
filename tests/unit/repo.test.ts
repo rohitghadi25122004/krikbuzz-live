@@ -1,12 +1,17 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { createServer, get } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import express from 'express';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Ball, InningsSummary } from '../../shared/protocol.ts';
 import { reduceBalls } from '../../shared/scoring.ts';
 import { createDb } from '../../server/src/db/index.ts';
 import { nextBall } from '../../server/src/engine/simulate.ts';
 import { DEMO_TEAMS } from '../../server/src/engine/teams.ts';
+import { createMemoryLimiter } from '../../server/src/realtime/rate-limit.ts';
+import { matchesRoutes } from '../../server/src/routes/matches.ts';
 import { createRepo } from '../../server/src/services/repo.ts';
 import { seedMatches } from '../../server/src/services/seed.ts';
-import type { Db, Repo } from '../../server/src/types.ts';
+import type { AppContext, Db, Repo } from '../../server/src/types.ts';
 
 let db: Db;
 let repo: Repo;
@@ -71,6 +76,7 @@ describe('repo', () => {
     expect(await repo.ballsSince('demo', 0)).toEqual(balls);
     expect((await repo.ballsSince('demo', 3)).map((b) => b.seq)).toEqual(balls.slice(3).map((b) => b.seq));
     expect(await repo.ballsSince('demo', balls.length)).toEqual([]);
+    expect((await repo.ballsSince('demo', 3, 2)).map((b) => b.seq)).toEqual([4, 5]);
     expect(await repo.getState('demo')).toEqual(reduceBalls('demo', DEMO_TEAMS, 1, balls));
     const last = balls.at(-1)!;
     expect((await repo.listMatches())[0]).toMatchObject({ lastSeq: last.seq, score: last.score, result: last.result, innings: 2, target: last.target });
@@ -122,5 +128,81 @@ describe('repo', () => {
     expect(await repo.ballsOfGame('demo', 1)).toEqual([]);
     expect(await repo.ballsSince('demo', 0)).toEqual([next]);
     expect(await db.query('SELECT status FROM predictions')).toEqual([{ status: 'scored' }]);
+  });
+});
+
+describe('GET /balls', () => {
+  const cleanup: (() => unknown)[] = [];
+  afterEach(async () => { for (const fn of cleanup.splice(0).reverse()) await fn(); vi.restoreAllMocks(); });
+  /** The route on a match of `total` balls, each padded to about `size` bytes. */
+  async function serve(total: number, size = 10, onRead: (since: number) => void = () => {}) {
+    const reads: (number | undefined)[] = [];
+    const fake = {
+      getMatch: async () => ({ id: 'demo' }),
+      async ballsSince(_id: string, since: number, limit?: number) {
+        reads.push(limit);
+        onRead(since);
+        return Array.from({ length: Math.min(limit ?? total, Math.max(0, total - since)) }, (_, i) => ({ seq: since + 1 + i, commentary: 'x'.repeat(size) }));
+      },
+    };
+    const limiter = createMemoryLimiter();
+    const app = express();
+    app.use(matchesRoutes({ repo: fake, limiter } as unknown as AppContext));
+    const errors: express.ErrorRequestHandler = (err, _req, res, _next) => { res.status(err.status ?? 500).set(err.headers ?? {}).json({ code: err.code }); };
+    app.use(errors);
+    const server = createServer(app);
+    await new Promise<void>((r) => { server.listen(0, '127.0.0.1', r); });
+    cleanup.push(async () => { await limiter.close(); server.closeAllConnections(); await new Promise((r) => server.close(r)); });
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/matches/demo/balls?since=`;
+    const seqs = async (since: number) => ((await (await fetch(url + since)).json()) as { balls: Ball[] }).balls.map((b) => b.seq);
+    return { url, seqs, reads };
+  }
+  const range = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => from + i);
+
+  it('sends every ball, whatever the page boundaries, reading one page at a time', async () => {
+    const { seqs, reads } = await serve(1500);
+    for (const since of [0, 1, 499, 500, 999, 1000, 1001, 1499, 1500, 9999]) expect(await seqs(since)).toEqual(range(since + 1, 1500));
+    expect(new Set(reads)).toEqual(new Set([500]));
+  });
+
+  it('breaks the response when a later page fails, instead of ending it as complete', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const { url } = await serve(1500, 10, (since) => { if (since >= 500) throw new Error('db down'); });
+    const res = await fetch(url + 0);
+    expect(res.status).toBe(200);
+    await expect(res.text()).rejects.toThrow();
+    const early = await fetch(url + 600);
+    expect(early.status).toBe(500);
+  });
+
+  it('waits for a slow client, and stops reading when it leaves', async () => {
+    const { url, reads } = await serve(100_000, 5000);
+    const req = get(url + 0);
+    req.on('error', () => {});
+    const res = await new Promise<import('node:http').IncomingMessage>((r) => { req.on('response', r); });
+    res.on('error', () => {});
+    await new Promise((r) => setTimeout(r, 400));
+    const held = reads.length;
+    expect(held).toBeLessThan(10);
+    await new Promise((r) => setTimeout(r, 200));
+    expect(reads.length).toBe(held);
+    req.destroy();
+    await new Promise((r) => setTimeout(r, 200));
+    expect(reads.length).toBeLessThanOrEqual(held + 1);
+  });
+
+  it('limits reads per address, long ones sooner', async () => {
+    const { url } = await serve(600);
+    const statuses = async (n: number, since: number) => {
+      const seen: number[] = [];
+      for (let i = 0; i < n; i++) { const res = await fetch(url + since); await res.arrayBuffer(); seen.push(res.status); }
+      return seen;
+    };
+    expect(await statuses(151, 0)).toEqual([...Array(150).fill(200), 429]);
+    expect(await statuses(149, 590)).toEqual(Array(149).fill(200));
+    const refused = await fetch(url + 590);
+    expect(refused.status).toBe(429);
+    expect(Number(refused.headers.get('retry-after'))).toBeGreaterThan(0);
+    expect(await refused.json()).toEqual({ code: 'rate_limited' });
   });
 });

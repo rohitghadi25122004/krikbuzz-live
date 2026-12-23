@@ -29,7 +29,7 @@ function fakeRepo(delay: () => number = () => 0) {
   return {
     balls, reads,
     getMatch: (id: string) => { reads.match++; return read(() => id === 'demo' ? { id, last_seq: balls.at(-1)?.seq ?? 0 } as MatchRow : null); },
-    ballsSince: (_id: string, since: number) => { reads.balls++; return read(() => balls.filter((b) => b.seq > since)); },
+    ballsSince: (_id: string, since: number, limit?: number) => { reads.balls++; return read(() => balls.filter((b) => b.seq > since).slice(0, limit)); },
   };
 }
 
@@ -43,8 +43,8 @@ async function serve(options: Omit<HubOptions, 'bus'> & { bus?: Bus }) {
   return { hub, bus, port: (server.address() as AddressInfo).port };
 }
 
-function client(port: number, query = 'matchId=demo') {
-  const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?${query}`);
+function client(port: number, query = 'matchId=demo', headers: Record<string, string> = {}) {
+  const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?${query}`, { headers });
   const messages: ServerMessage[] = [];
   ws.on('message', (d) => messages.push(JSON.parse(String(d))));
   ws.on('error', () => {});
@@ -116,7 +116,8 @@ it('no gap, duplicate or reorder in any interleaving of replay, live, lost and l
   await Promise.all(range(1, ROUNDS).map(async () => {
     const repo = fakeRepo(() => Math.random() * 12);
     repo.balls.push(...range(1, 20).map((n) => ball(n)));
-    const { port, bus } = await serve({ repo });
+    // Tiny pages, so that balls keep arriving, getting lost and coming twice right at page boundaries.
+    const { port, bus } = await serve({ repo, pageSize: 2 + (Math.random() < 0.5 ? 1 : 0) });
     let stop = false;
     const bowl = (async () => {
       for (let seq = 21; seq <= TOTAL; seq++) {
@@ -138,6 +139,7 @@ it('no gap, duplicate or reorder in any interleaving of replay, live, lost and l
     await bowl;
     for (const { since, c } of clients) {
       await expect.poll(() => c.seqs().at(-1), { timeout: 10_000 }).toBe(TOTAL);
+      await expect.poll(() => c.replayed()).toBeTruthy(); // follows one empty read after the last ball
       expect(c.seqs()).toEqual(range(since + 1, TOTAL));
       const at = c.messages.findIndex((m) => m.type === 'replay_complete');
       const done = c.messages[at] as Extract<ServerMessage, { type: 'replay_complete' }>;
@@ -145,6 +147,31 @@ it('no gap, duplicate or reorder in any interleaving of replay, live, lost and l
       expect(done.lastSeq).toBe(since + done.replayed);
     }
   }));
+});
+
+it('clients at different positions never share a page', async () => {
+  const repo = fakeRepo();
+  repo.balls.push(...range(1, 20).map((n) => ball(n)));
+  const getMatch = repo.getMatch;
+  let open = () => {};
+  const gate = new Promise<void>((r) => { open = r; });
+  repo.getMatch = async (id) => { await gate; return getMatch(id); };
+  const { port, bus, hub } = await serve({ repo, pageSize: 3 });
+  // The first one keeps the match read busy, so the next two get its answer, and ask for balls, in the same tick.
+  const online = (n: number) => expect.poll(() => hub.online('demo'), { interval: 2 }).toBe(n);
+  client(port);
+  await online(1);
+  const far = client(port, 'matchId=demo&since=0');
+  await online(2);
+  const near = client(port, 'matchId=demo&since=18');
+  await online(3);
+  repo.balls.push(ball(21), ball(22));
+  await bus.publish('demo', ball(22)); // 21 got lost
+  open();
+  await expect.poll(() => far.replayed()).toEqual({ type: 'replay_complete', lastSeq: 22, replayed: 22 });
+  await expect.poll(() => near.replayed()).toEqual({ type: 'replay_complete', lastSeq: 22, replayed: 4 });
+  expect(near.seqs()).toEqual(range(19, 22));
+  expect(far.seqs()).toEqual(range(1, 22));
 });
 
 it('keeps commentary that arrives during a replay, after its ball', async () => {
@@ -161,7 +188,8 @@ it('100 clients get every ball within a second, serialised once, and share repla
   const repo = fakeRepo(() => 5);
   repo.balls.push(...range(1, 240).map((n) => ball(n, 'x'.repeat(500))));
   const { port, bus, hub } = await serve({ repo });
-  const clients = range(1, 100).map((i) => client(port, `matchId=demo&since=${i}`));
+  // As after a dropped network: everyone comes back from the same ball.
+  const clients = range(1, 100).map(() => client(port, 'matchId=demo&since=100'));
   await expect.poll(() => clients.every((c) => c.replayed()), { timeout: 10_000 }).toBe(true);
   expect(hub.online('demo')).toBe(100);
   expect(repo.reads.balls).toBeLessThan(50);
@@ -176,7 +204,7 @@ it('100 clients get every ball within a second, serialised once, and share repla
   }
   expect(stringify.mock.calls.filter(([m]) => (m as Ball)?.type === 'ball')).toHaveLength(10);
   expect(Math.max(...times)).toBeLessThan(1000);
-  clients.forEach((c, i) => expect(c.seqs()).toEqual(range(i + 2, 250)));
+  for (const c of clients) expect(c.seqs()).toEqual(range(101, 250));
 });
 
 /** Speaks just enough HTTP to join, then never reads a byte. */
@@ -186,6 +214,7 @@ async function stalledClient(port: number, query: string) {
   socket.on('error', () => {});
   socket.pause();
   socket.write(`GET /ws?${query} HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ${Buffer.from('0123456789abcdef').toString('base64')}\r\n\r\n`);
+  return socket;
 }
 
 it('drops a client that stops reading; the others do not notice', async () => {
@@ -214,6 +243,40 @@ it('a stalled replay is cut off instead of filling memory', async () => {
   await stalledClient(port, 'matchId=demo&since=0');
   await expect.poll(() => hub.online('demo')).toBe(1);
   await expect.poll(() => hub.online('demo'), { timeout: 5000 }).toBe(0);
+});
+
+it('a client that only sips its replay is cut off too; a slow DB is not held against a client', async () => {
+  const repo = fakeRepo();
+  repo.balls.push(...range(1, 1000).map((n) => ball(n, 'x'.repeat(20_000))));
+  const limits = { pageSize: 100, replayStallMs: 300, replayPageMs: 10 };
+  const { port, hub } = await serve({ repo, ...limits });
+  const sipper = await stalledClient(port, 'matchId=demo&since=0');
+  let taken = 0;
+  sipper.on('data', (d) => { taken += d.length; sipper.pause(); });
+  const sip = setInterval(() => sipper.resume(), 20);
+  cleanup.push(() => clearInterval(sip));
+  await expect.poll(() => hub.online('demo')).toBe(1);
+  await expect.poll(() => hub.online('demo'), { timeout: 5000 }).toBe(0);
+  expect(taken).toBeGreaterThan(200_000);
+
+  const slowDb = fakeRepo(() => 80);
+  slowDb.balls.push(...range(1, 1000).map((n) => ball(n)));
+  const other = await serve({ repo: slowDb, ...limits });
+  const good = client(other.port, 'matchId=demo&since=0');
+  await expect.poll(() => good.replayed(), { timeout: 5000 }).toEqual({ type: 'replay_complete', lastSeq: 1000, replayed: 1000 });
+});
+
+it('limits open sockets per address, and frees the place when one closes', async () => {
+  const { port, hub } = await serve({ repo: fakeRepo(), config: { trustedHops: 1 }, maxSocketsPerAddress: 3, presenceMs: 20 });
+  const from = (ip: string) => client(port, 'matchId=demo', { 'x-forwarded-for': ip });
+  const first = range(1, 3).map(() => from('203.0.113.1'));
+  await Promise.all(first.map((c) => c.ready()));
+  expect((await from('203.0.113.1').closed).code).toBe(4429);
+  await from('203.0.113.2').ready();
+  first[0]!.ws.close();
+  await first[0]!.closed;
+  await from('203.0.113.1').ready();
+  expect(hub.online('demo')).toBe(4);
 });
 
 it('drops sockets that stop answering pings, keeps the rest', async () => {
