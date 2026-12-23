@@ -54,7 +54,8 @@ function client(port: number, query = 'matchId=demo', headers: Record<string, st
     ws, messages, closed,
     seqs: () => messages.flatMap((m) => m.type === 'ball' ? [m.seq] : []),
     replayed: () => messages.find((m) => m.type === 'replay_complete'),
-    ready: () => expect.poll(() => messages.length, { interval: 5 }).toBeGreaterThan(0),
+    // The first message can be the viewer count, which goes out at most every 2 s.
+    ready: () => expect.poll(() => messages.length, { interval: 5, timeout: 5000 }).toBeGreaterThan(0),
   };
 }
 
@@ -185,7 +186,8 @@ it('keeps commentary that arrives during a replay, after its ball', async () => 
 });
 
 it('100 clients get every ball within a second, serialised once, and share replay reads', async () => {
-  const repo = fakeRepo(() => 5);
+  // Slow enough that clients joining together overlap on any machine.
+  const repo = fakeRepo(() => 50);
   repo.balls.push(...range(1, 240).map((n) => ball(n, 'x'.repeat(500))));
   const { port, bus, hub } = await serve({ repo });
   // As after a dropped network: everyone comes back from the same ball.

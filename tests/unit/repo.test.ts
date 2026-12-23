@@ -168,9 +168,8 @@ describe('GET /balls', () => {
   it('breaks the response when a later page fails, instead of ending it as complete', async () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
     const { url } = await serve(1500, 10, (since) => { if (since >= 500) throw new Error('db down'); });
-    const res = await fetch(url + 0);
-    expect(res.status).toBe(200);
-    await expect(res.text()).rejects.toThrow();
+    // The cut can come before or after the headers arrive. Either way the client must see an error, never a short list.
+    await expect(fetch(url + 0).then((res) => res.text())).rejects.toThrow();
     const early = await fetch(url + 600);
     expect(early.status).toBe(500);
   });
