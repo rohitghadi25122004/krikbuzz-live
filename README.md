@@ -78,11 +78,11 @@ DATABASE_URL=postgres://krikbuzz:krikbuzz@localhost:5432/krikbuzz REDIS_URL=redi
 | M5 | Live chat, 5 messages per 10 s, abuse blocked by rules and AI | [chat.ts](server/src/services/chat.ts), [moderation.ts](server/src/ai/moderation.ts) | [chat](tests/contract/chat.test.ts): rules only |
 | M6a | A line of commentary for every ball, from the ball data only, never delaying the feed | [commentary.ts](server/src/ai/commentary.ts) | [live](tests/contract/live.test.ts): built-in text only |
 | M6b | "Ask the match" answers from stored data and refuses the rest | [ask.ts](server/src/ai/ask.ts) | [ask](tests/contract/ask.test.ts): rules only |
-| M7 | Mobile layout, loading, empty and error states, keyboard and screen reader basics | [web/src](web/src) | Built, not verified |
+| M7 | Mobile layout, loading, empty and error states, keyboard and screen reader basics | [web/src](web/src) | Layout checked in a browser at 360, 375 and 1280 px. Not yet tried with a screen reader |
 | G1 | Two instances with Redis; one takes over when the other dies | [bus.ts](server/src/realtime/bus.ts), [runner.ts](server/src/sim/runner.ts) | [two-instances](tests/load/two-instances.ts): passed on real Postgres with a small stand-in for Redis, not yet on a real Redis |
 | G2 | Innings summary with 3 highlights | [summary.ts](server/src/ai/summary.ts) | [scorecard](tests/contract/scorecard.test.ts): built-in text only |
 | Bonus | Push notification when a wicket falls | [push.ts](server/src/services/push.ts), [sw.js](web/public/sw.js) | [matches](tests/contract/matches.test.ts) covers subscribing. Delivery to a browser: built, not verified |
-| Bonus | Installable app that shows the last scorecard offline | [offline.ts](web/src/lib/offline.ts), [sw.js](web/public/sw.js) | Built, not verified |
+| Bonus | Installable app that shows the last scorecard offline | [offline.ts](web/src/lib/offline.ts), [sw.js](web/public/sw.js) | Checked in a browser: with the server stopped, the app opens and shows the scorecard. Installing on a phone: not verified |
 | Bonus | Ask by voice | [voice.ts](web/src/lib/voice.ts) | Built, not verified |
 
 The always-live `demo` match is checked by [loop](tests/contract/loop.test.ts): it starts the next game by itself, and `seq` keeps counting.
