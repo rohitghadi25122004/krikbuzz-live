@@ -1,0 +1,279 @@
+import type { IncomingMessage, Server } from 'node:http';
+import type { Duplex } from 'node:stream';
+import { WebSocketServer } from 'ws';
+import type { WebSocket } from 'ws';
+import type { ServerMessage } from '../../../shared/protocol.ts';
+import type { Bus, Hub, Repo } from '../types.ts';
+
+export interface HubOptions {
+  repo: Pick<Repo, 'getMatch' | 'ballsSince'>;
+  bus: Bus;
+  /** How often to look in the DB for balls the bus did not deliver. 0 = never. Default: 2000 on a Redis bus, else 0. */
+  dbPollMs?: number;
+  pingMs?: number;
+  presenceMs?: number;
+  /** A live client with more unsent bytes than this is dropped; it reconnects with `since`. */
+  maxBufferedBytes?: number;
+  /** A replaying client that takes nothing for this long is dropped. */
+  replayStallMs?: number;
+}
+
+/** One serialised message; seq is set for balls only. */
+interface Line { seq: number | null; data: Buffer }
+interface Client {
+  ws: WebSocket; room: Room; since: number | null; lastSent: number; alive: boolean;
+  /** Not null while catching up from the DB: live messages wait here so order is kept. */
+  waiting: Line[] | null;
+}
+interface Room { matchId: string; clients: Set<Client>; presenceDirty: boolean; presenceTimer: NodeJS.Timeout | null }
+
+const REPLAY_CHUNK = 100;
+const MAX_WAITING = 5000;
+
+const encode = (msg: ServerMessage): Line => ({ seq: msg.type === 'ball' ? msg.seq : null, data: Buffer.from(JSON.stringify(msg)) });
+
+/**
+ * Lets clients that catch up at the same time share one DB read. Callers may only join a read that has
+ * NOT started: a running one may have missed a ball that was published before the caller registered.
+ */
+function shareReads<R>(run: (matchId: string, since: number) => Promise<R>) {
+  const running = new Map<string, Promise<unknown>>();
+  const queued = new Map<string, { since: number; result: Promise<R> }>();
+  return (matchId: string, since: number): Promise<R> => {
+    const open = queued.get(matchId);
+    if (open) { open.since = Math.min(open.since, since); return open.result; }
+    const before = running.get(matchId) ?? Promise.resolve();
+    const entry = { since } as { since: number; result: Promise<R> };
+    entry.result = before.catch(() => {}).then(async () => {
+      queued.delete(matchId);
+      running.set(matchId, entry.result);
+      try { return await run(matchId, entry.since); }
+      finally { if (running.get(matchId) === entry.result) running.delete(matchId); }
+    });
+    queued.set(matchId, entry);
+    return entry.result;
+  };
+}
+
+export function createHub(options: HubOptions): Hub {
+  const { repo, bus } = options;
+  const dbPollMs = options.dbPollMs ?? ((bus as { remote?: boolean }).remote ? 2000 : 0);
+  const pingMs = options.pingMs ?? 25_000;
+  const presenceMs = options.presenceMs ?? 2000;
+  const maxBufferedBytes = options.maxBufferedBytes ?? 1024 * 1024;
+  const replayStallMs = options.replayStallMs ?? 30_000;
+
+  const wss = new WebSocketServer({ noServer: true, clientTracking: true, perMessageDeflate: false, maxPayload: 1024 });
+  const rooms = new Map<string, Room>();
+  const attached: { server: Server; onUpgrade: (req: IncomingMessage, socket: Duplex, head: Buffer) => void }[] = [];
+  let closed = false;
+
+  const readMatch = shareReads((matchId) => repo.getMatch(matchId));
+  const readBalls = shareReads(async (matchId, since) => (await repo.ballsSince(matchId, since)).map(encode));
+
+  const isOpen = (c: Client) => c.room.clients.has(c) && c.ws.readyState === c.ws.OPEN;
+
+  function remove(c: Client) {
+    if (!c.room.clients.delete(c)) return;
+    c.waiting = null;
+    if (c.room.clients.size === 0) {
+      if (c.room.presenceTimer) clearTimeout(c.room.presenceTimer);
+      rooms.delete(c.room.matchId);
+    } else presenceChanged(c.room);
+  }
+  function drop(c: Client) { remove(c); c.ws.terminate(); }
+  function reject(c: Client, code: number, reason: string) { remove(c); c.ws.close(code, reason); }
+
+  function write(c: Client, line: Line, done?: () => void) {
+    if (line.seq !== null) c.lastSent = line.seq;
+    c.ws.send(line.data, { binary: false }, done);
+  }
+
+  /** Resolves once the socket has taken this message, so a big replay never piles up in memory. */
+  function writeAndDrain(c: Client, line: Line): Promise<void> {
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => { drop(c); resolve(); }, replayStallMs);
+      const done = () => { clearTimeout(timer); c.ws.off('close', done); resolve(); };
+      c.ws.once('close', done);
+      write(c, line, done);
+    });
+  }
+
+  async function sendMissed(c: Client): Promise<number> {
+    const lines = await readBalls(c.room.matchId, c.lastSent);
+    let sent = 0;
+    for (const line of lines) {
+      if (line.seq! <= c.lastSent) continue;
+      if (!isOpen(c)) return sent;
+      if (++sent % REPLAY_CHUNK === 0) await writeAndDrain(c, line); else write(c, line);
+    }
+    return sent;
+  }
+
+  /** Sends what waited, in order, and goes live. Returns false if a ball is missing before one of them. */
+  function goLive(c: Client, trustDb: boolean): boolean {
+    const waiting = c.waiting!;
+    for (let i = 0; i < waiting.length; i++) {
+      const line = waiting[i]!;
+      if (line.seq !== null) {
+        if (line.seq <= c.lastSent) continue;
+        if (line.seq > c.lastSent + 1 && !trustDb) { waiting.splice(0, i); return false; }
+      }
+      write(c, line);
+      // Only the first jump was checked against the DB.
+      if (line.seq !== null) trustDb = false;
+    }
+    c.waiting = null;
+    return true;
+  }
+
+  async function catchUp(c: Client, joining: boolean) {
+    try {
+      if (joining) {
+        const match = await readMatch(c.room.matchId, 0);
+        if (!match) return reject(c, 4404, 'Unknown match');
+        if (!isOpen(c)) return;
+        presenceChanged(c.room);
+        // A `since` ahead of the match (e.g. after a data reset) would silence the client; replay_complete tells it the real seq.
+        c.lastSent = Math.min(c.since ?? match.last_seq, match.last_seq);
+        if (c.since !== null) {
+          const replayed = await sendMissed(c);
+          if (!isOpen(c)) return;
+          write(c, encode({ type: 'replay_complete', lastSeq: c.lastSent, replayed }));
+        }
+      }
+      // A ball after a gap was committed before it was published, so a read made now contains the gap too.
+      // If that read finds nothing, those balls no longer exist.
+      let trustDb = joining ? false : (await sendMissed(c)) === 0;
+      while (isOpen(c) && !goLive(c, trustDb)) trustDb = (await sendMissed(c)) === 0;
+    } catch (err) {
+      console.error(`[hub] catch-up failed for ${c.room.matchId}`, err);
+      reject(c, 1011, 'Try again');
+    }
+  }
+
+  function startCatchUp(c: Client, waiting: Line[]) {
+    c.waiting = waiting;
+    void catchUp(c, false);
+  }
+
+  function deliver(c: Client, line: Line) {
+    if (!isOpen(c)) return;
+    if (c.waiting) {
+      c.waiting.push(line);
+      if (c.waiting.length > MAX_WAITING) drop(c);
+      return;
+    }
+    if (line.seq !== null) {
+      if (line.seq <= c.lastSent) return;
+      if (line.seq > c.lastSent + 1) return startCatchUp(c, [line]);
+    }
+    if (c.ws.bufferedAmount > maxBufferedBytes) return drop(c);
+    write(c, line);
+  }
+
+  function broadcast(room: Room, msg: ServerMessage) {
+    const line = encode(msg);
+    for (const c of room.clients) {
+      try { deliver(c, line); } catch (err) { console.error('[hub] send failed', err); drop(c); }
+    }
+  }
+
+  /** Counts this instance's sockets only; with several instances each reports its own viewers. */
+  function presenceChanged(room: Room) {
+    room.presenceDirty = true;
+    if (room.presenceTimer || closed) return;
+    sendPresence(room);
+  }
+  function sendPresence(room: Room) {
+    room.presenceDirty = false;
+    room.presenceTimer = setTimeout(() => {
+      room.presenceTimer = null;
+      if (room.presenceDirty) sendPresence(room);
+    }, presenceMs);
+    broadcast(room, { type: 'presence', matchId: room.matchId, online: room.clients.size });
+  }
+
+  function onConnection(ws: WebSocket, req: IncomingMessage) {
+    ws.on('error', () => {}); // 'close' always follows; without a listener the process would crash
+    const params = new URL(req.url ?? '/', 'http://localhost').searchParams;
+    const matchId = params.get('matchId');
+    const since = params.get('since');
+    if (!matchId) return ws.close(4400, 'matchId is required');
+    if (since !== null && !/^\d{1,9}$/.test(since)) return ws.close(4400, 'since must be a whole number, 0 or more');
+
+    let room = rooms.get(matchId);
+    if (!room) rooms.set(matchId, room = { matchId, clients: new Set(), presenceDirty: false, presenceTimer: null });
+    // Registered as waiting BEFORE any DB read, so no ball can fall between the read and going live.
+    const client: Client = { ws, room, since: since === null ? null : Number(since), lastSent: 0, alive: true, waiting: [] };
+    room.clients.add(client);
+    ws.on('close', () => remove(client));
+    ws.on('pong', () => { client.alive = true; });
+    void catchUp(client, true);
+  }
+
+  const pingTimer = setInterval(() => {
+    for (const room of rooms.values()) for (const c of room.clients) {
+      if (!c.alive) { drop(c); continue; }
+      c.alive = false;
+      if (c.ws.readyState === c.ws.OPEN) c.ws.ping();
+    }
+  }, pingMs);
+  pingTimer.unref();
+
+  /** Redis may lose messages; the DB never does. */
+  async function repairFromDb() {
+    for (const room of [...rooms.values()]) {
+      try {
+        const match = await readMatch(room.matchId, 0);
+        if (!match) continue;
+        for (const c of room.clients) if (!c.waiting && c.lastSent < match.last_seq) startCatchUp(c, []);
+      } catch (err) { console.error('[hub] db poll failed', err); }
+    }
+  }
+  let pollTimer: NodeJS.Timeout | undefined;
+  function schedulePoll() {
+    if (closed || dbPollMs <= 0) return;
+    pollTimer = setTimeout(() => { void pollOnce(); }, dbPollMs);
+    pollTimer.unref();
+  }
+  async function pollOnce() { await repairFromDb(); schedulePoll(); }
+  schedulePoll();
+
+  bus.subscribe((matchId, msg) => {
+    const room = rooms.get(matchId);
+    if (room && !closed) broadcast(room, msg);
+  });
+
+  return {
+    attach(server) {
+      const onUpgrade = (req: IncomingMessage, socket: Duplex, head: Buffer) => {
+        const path = (req.url ?? '').split('?')[0];
+        if (closed || path !== '/ws') {
+          socket.on('error', () => {});
+          socket.end(`HTTP/1.1 ${closed ? '503 Service Unavailable' : '404 Not Found'}\r\nConnection: close\r\n\r\n`);
+          return;
+        }
+        wss.handleUpgrade(req, socket, head, (ws) => onConnection(ws, req));
+      };
+      server.on('upgrade', onUpgrade);
+      attached.push({ server, onUpgrade });
+    },
+    online: (matchId) => rooms.get(matchId)?.clients.size ?? 0,
+    async close() {
+      if (closed) return;
+      closed = true;
+      clearInterval(pingTimer);
+      clearTimeout(pollTimer);
+      for (const room of rooms.values()) if (room.presenceTimer) clearTimeout(room.presenceTimer);
+      const sockets = [...wss.clients];
+      const allClosed = Promise.all(sockets.map((ws) => new Promise<void>((resolve) => { ws.once('close', () => resolve()); })));
+      for (const ws of sockets) ws.close(1001, 'Server restarting');
+      const force = setTimeout(() => { for (const ws of wss.clients) ws.terminate(); }, 1000);
+      await allClosed;
+      clearTimeout(force);
+      for (const { server, onUpgrade } of attached) server.off('upgrade', onUpgrade);
+      wss.close();
+    },
+  };
+}
