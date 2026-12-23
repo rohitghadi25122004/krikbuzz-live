@@ -140,7 +140,10 @@ function byRules(q: string, player: string | undefined): Intent | null {
     if (has(/\bout\b|\bhow (?:was|did|is)\b.*\b(?:dismissed|bowled|caught)\b/)) return { name: 'player_batting' };
     if (shot) return { name: 'boundaries', shot };
     if (has(/\b(?:wickets?|wkts?|bowl\w*|econom\w*|overs?|conced\w*|figures|spell|maidens?)\b/)) return { name: 'player_bowling' };
-    return { name: 'player_batting' };
+    // A name alone is no reason to quote figures: "how old is X?" must fall through and be refused.
+    const batting = has(/\b(?:runs?|scor\w*|bat\w*|balls?|strike ?rate|sr|faced|innings|stats?|numbers|perform\w*|doing|playing|played|made|fifty|50|century|100|kitn[aei]|kais[aei])\b|\bhow(?:s| is| was| did| has)\b/);
+    const nameOnly = q.split(' ').every((w) => player.toLowerCase().split(/\s+/).some((part) => likeness(w, part) > 0));
+    return batting || nameOnly ? { name: 'player_batting' } : null;
   }
   if (has(/\b(?:best|top|leading) (?:bowler|bowling|wicket)|\bbest figures\b|\bmost wickets?\b|\bwicket taker\b|\bhighest wickets?\b|\bsabse (?:zyada|jyada|zada|ach+h?[aei]) (?:\w+ )?(?:wickets?|bowl\w*)\b|\bwickets? sabse\b/)) return { name: 'best_bowler' };
   if (shot && !has(/\b(?:runs?|score)\b/)) return { name: 'boundaries', shot, most: has(/\b(?:most|max|maximum|highest|sabse)\b/) };
