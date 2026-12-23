@@ -73,8 +73,8 @@ const errorHandler: ErrorRequestHandler = (err, req, res, next) => {
 function buildHttp(ctx: AppContext): express.Express {
   const app = express();
   app.disable('x-powered-by');
-  // One proxy hop: the client address is the last one the proxy added, not whatever the client claims.
-  if (ctx.config.trustProxy) app.set('trust proxy', 1);
+  // Counted from our side, so the client address is one a proxy added, not whatever the client claims.
+  if (ctx.config.trustedHops) app.set('trust proxy', ctx.config.trustedHops);
   app.use(securityHeaders);
 
   const noStore: RequestHandler = (_req, res, next) => { res.set('Cache-Control', 'no-store'); next(); };
@@ -121,8 +121,10 @@ export async function createApp(
   const auth = await createAuth({ db, config });
   const hub = createHub({ repo, bus });
   const runner = createRunner({ db, repo, bus, config });
-  const commentator = createCommentator({ llm, repo, bus });
-  const summarizer = createSummarizer({ llm, repo, bus });
+  // AI calls are only worth spending while someone is connected.
+  const isWatched = (id: string): boolean => hub.online(id) > 0;
+  const commentator = createCommentator({ llm, repo, bus, isWatched });
+  const summarizer = createSummarizer({ llm, repo, bus, isWatched });
   const moderator = createModerator({ llm });
   const asker = createAsker({ llm, repo });
   const predictions = createPredictions({ db, repo, bus });

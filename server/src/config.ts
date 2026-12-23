@@ -20,6 +20,14 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     const raw = text(key)?.toLowerCase();
     return raw === undefined ? fallback : ['1', 'true', 'yes', 'on'].includes(raw);
   };
+  /** A number of proxies, or true/false for one or none. */
+  const hops = (key: string): number => {
+    const raw = text(key)?.toLowerCase() ?? '0';
+    if (/^\d{1,2}$/.test(raw)) return Number(raw);
+    if (['true', 'yes', 'on'].includes(raw)) return 1;
+    if (['false', 'no', 'off'].includes(raw)) return 0;
+    throw new Error(`${key} must be true, false or a number of proxies, got "${raw}"`);
+  };
   const dataDir = text('DATA_DIR') ?? './data/pg';
 
   return {
@@ -32,11 +40,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     adminPassword: text('ADMIN_PASSWORD'),
     ballIntervalMs: int('BALL_INTERVAL_MS', 2500, 100, 3000),
     oversPerInnings: int('OVERS', 20, 1, 50),
-    keepGames: int('KEEP_GAMES', 50, 1, 100_000),
+    keepGames: int('KEEP_GAMES', 10, 1, 100_000),
     llmProviders: providersFromEnv(env),
     vapidSubject: text('VAPID_SUBJECT') ?? 'mailto:admin@example.com',
     instanceId: randomUUID(),
-    trustProxy: flag('TRUST_PROXY', false),
+    trustedHops: hops('TRUST_PROXY'),
     webDist: resolve(ROOT, 'dist/web'),
     autoStart: flag('AUTO_START', true),
   };
