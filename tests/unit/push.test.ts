@@ -26,6 +26,16 @@ let pg: PGlite;
 let db: Db;
 let push: Push;
 const send = vi.fn<PushSender>();
+const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+/** The last path segment decides the answer: a number is a status code, "down" a network failure, "hang" no answer, else OK. */
+const answerByPath: PushSender = async ({ endpoint }) => {
+  const id = endpoint.split('/').at(-1)!.split('-')[0]!;
+  if (id === 'hang') await new Promise(() => {});
+  if (id === 'down') throw Object.assign(new Error('getaddrinfo ENOTFOUND'), { code: 'ENOTFOUND' });
+  if (Number(id)) throw Object.assign(new Error('refused'), { statusCode: Number(id) });
+};
+const wickets = async (n: number) => { for (let i = 0; i < n; i++) await push.onBall(wicketBall); };
 const endpoints = async () => (await db.query<{ endpoint: string }>('SELECT endpoint FROM push_subscriptions ORDER BY endpoint')).map((r) => r.endpoint);
 
 beforeAll(async () => {
@@ -40,6 +50,8 @@ afterAll(() => pg.close());
 beforeEach(async () => {
   await pg.exec('DELETE FROM push_subscriptions');
   send.mockReset().mockResolvedValue(undefined);
+  warn.mockClear();
+  error.mockClear();
   push = await createPush({ db, config, send });
 });
 
@@ -62,7 +74,7 @@ describe('VAPID keys', () => {
 describe('subscribe', () => {
   it.each([
     fcm('abc'), 'https://updates.push.services.mozilla.com/wpush/v2/abc', 'https://wns2-by3p.notify.windows.com/w/?token=abc',
-    'https://web.push.apple.com/abc', 'https://jmt17.googleapis.com/fcm/send/abc',
+    'https://web.push.apple.com/abc', 'https://jmt17.google.com/fcm/send/abc', 'https://fcm.googleapis.com/wp/abc',
   ])('accepts %s', async (endpoint) => {
     await push.subscribe(M, 'u1', subFor(endpoint));
     expect(await endpoints()).toEqual([endpoint]);
@@ -70,7 +82,7 @@ describe('subscribe', () => {
 
   it.each([
     'http://fcm.googleapis.com/x', 'https://localhost/x', 'https://127.0.0.1/x', 'https://169.254.169.254/latest', 'https://evil.test/fcm.googleapis.com',
-    'https://fcm.googleapis.com.evil.test/x', 'https://evilgoogleapis.com/x', 'https://fcm.googleapis.com@evil.test/x', 'https://fcm.googleapis.com:8443/x',
+    'https://fcm.googleapis.com.evil.test/x', 'https://evilgoogleapis.com/x', 'https://made-up.googleapis.com/x', 'https://storage.googleapis.com/x', 'https://x.fcm.googleapis.com/x', 'https://www.google.com/x', 'https://fcm.googleapis.com@evil.test/x', 'https://fcm.googleapis.com:8443/x',
     'https://u:p@fcm.googleapis.com/x', 'https://evil.test#.googleapis.com', 'https://evil.test\\.googleapis.com/', 'file:///etc/passwd', 'nope', '', 5, undefined,
     `https://fcm.googleapis.com/${'x'.repeat(3000)}`,
   ])('rejects endpoint %j', async (endpoint) => {
@@ -111,17 +123,72 @@ describe('onBall', () => {
     expect(JSON.parse(payload)).toEqual({ title: 'Wicket! A Batter caught', body: 'Mumbai Meteors 54/3 (7.2 ov)', url: '/?match=demo', tag: 'wicket-demo' });
   });
 
-  it('forgets dead subscriptions, keeps ones that failed for another reason, and never throws', async () => {
-    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
-    for (const id of ['404', '410', '500', 'ok']) await push.subscribe(M, 'u1', subFor(fcm(id)));
-    send.mockImplementation(async ({ endpoint }) => {
-      const statusCode = Number(endpoint.split('/').at(-1));
-      if (statusCode) throw Object.assign(new Error('refused'), { statusCode });
-    });
-    await push.onBall(wicketBall);
-    expect(await endpoints()).toEqual([fcm('500'), fcm('ok')]);
-    expect(log).toHaveBeenCalledTimes(1);
-    log.mockRestore();
+  it('removes dead subscriptions at once and keeps ones that may recover', async () => {
+    const all = ['400', '404', '410', '408', '413', '429', '500', '503', 'ok'];
+    for (const id of all) await push.subscribe(M, 'u1', subFor(fcm(id)));
+    send.mockImplementation(answerByPath);
+    await wickets(4);
+    expect(await endpoints()).toEqual(['408', '413', '429', '500', '503', 'ok'].map(fcm));
+    expect(error).not.toHaveBeenCalled();
+  });
+
+  it('never removes anyone when the service refuses our keys, and says so once', async () => {
+    for (const id of ['401', '403', '403-b']) await push.subscribe(M, 'u1', subFor(fcm(id)));
+    await push.subscribe(M, 'u1', subFor('https://web.push.apple.com/ok'));
+    send.mockImplementation(answerByPath);
+    await wickets(5);
+    expect(await endpoints()).toHaveLength(4);
+    expect(error).toHaveBeenCalledTimes(1);
+  });
+
+  it('removes a refused subscription after three tries when the same service accepts our keys for others', async () => {
+    for (const id of ['403', 'ok']) await push.subscribe(M, 'u1', subFor(fcm(id)));
+    send.mockImplementation(answerByPath);
+    await wickets(2);
+    expect(await endpoints()).toHaveLength(2);
+    await wickets(1);
+    expect(await endpoints()).toEqual([fcm('ok')]);
+    expect(error).not.toHaveBeenCalled();
+  });
+
+  it('removes a subscription after three network failures in a row', async () => {
+    for (const id of ['down', 'ok']) await push.subscribe(M, 'u1', subFor(fcm(id)));
+    send.mockImplementation(answerByPath);
+    await wickets(2);
+    send.mockImplementation(async () => {});
+    await wickets(1);
+    send.mockImplementation(answerByPath);
+    await wickets(2);
+    expect(await endpoints()).toHaveLength(2);
+    await wickets(1);
+    expect(await endpoints()).toEqual([fcm('ok')]);
+  });
+
+  it('keeps everyone when our own network is down', async () => {
+    for (const id of ['down-a', 'down-b']) await push.subscribe(M, 'u1', subFor(fcm(id)));
+    send.mockImplementation(answerByPath);
+    await wickets(5);
+    expect(await endpoints()).toHaveLength(2);
+  });
+
+  it('gives up on a pile of silent rows in time, and serves known good fans first', async () => {
+    await push.subscribe(M, 'u1', subFor(fcm('ok')));
+    send.mockImplementation(answerByPath);
+    await wickets(1);
+    await db.query("INSERT INTO push_subscriptions (endpoint, match_id, payload) SELECT e, 'demo', json_build_object('endpoint', e) FROM (SELECT 'https://fcm.googleapis.com/hang-' || g AS e FROM generate_series(1, 400) g) t");
+    send.mockClear();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    try {
+      const start = Date.now();
+      let done = false;
+      const run = push.onBall(wicketBall).then(() => { done = true; });
+      while (!done) { await vi.advanceTimersByTimeAsync(50); await new Promise((r) => setImmediate(r)); }
+      await run;
+      expect(Date.now() - start).toBeLessThan(16_000);
+    } finally { vi.useRealTimers(); }
+    expect(send.mock.calls[0]![0].endpoint).toBe(fcm('ok'));
+    expect(send.mock.calls.length).toBeLessThan(300);
+    expect(warn).toHaveBeenLastCalledWith(expect.stringMatching(/^push: 1\/401 delivered .* [1-9]\d* out of time$/));
   });
 
   it('reaches everyone with a bounded number of sends in flight', async () => {
@@ -131,7 +198,7 @@ describe('onBall', () => {
     send.mockImplementation(async () => { peak = Math.max(peak, ++active); await new Promise((r) => setTimeout(r, 2)); active--; });
     await push.onBall(wicketBall);
     expect(send).toHaveBeenCalledTimes(100);
-    expect(peak).toBe(20);
+    expect(peak).toBe(50);
   });
 });
 

@@ -5,9 +5,14 @@ import { HttpError } from '../errors.ts';
 import type { Config, Db, Push } from '../types.ts';
 
 const SETTINGS_KEY = 'vapid';
-const CONCURRENCY = 20;
+const CONCURRENCY = 50;
 const TTL_SECONDS = 60;
-const TIMEOUT_MS = 5000;
+const TIMEOUT_MS = 3000;
+/** No send starts later than this after a wicket, so one fan-out lasts at most this plus TIMEOUT_MS. */
+const FANOUT_MS = 10_000;
+const MAX_STRIKES = 3;
+/** 4xx answers that do not mean the subscription is dead: slow down, try later, or our own payload is too big. */
+const RETRYABLE = new Set([408, 413, 425, 429]);
 const MAX_PER_USER = 10;
 const MAX_ENDPOINT = 2048;
 
@@ -16,13 +21,15 @@ export type PushSender = (subscription: PushSubscription, payload: string) => Pr
 
 function bad(message: string): HttpError { return new HttpError(400, 'bad_request', message); }
 
-const PUSH_DOMAINS = ['.googleapis.com', '.push.services.mozilla.com', '.notify.windows.com', '.push.apple.com'];
+/** Chrome stable uses the first; Beta, Dev and Canary the second (Chromium's push_messaging_constants.cc). */
+const PUSH_HOSTS = ['fcm.googleapis.com', 'jmt17.google.com'];
+const PUSH_DOMAINS = ['.push.services.mozilla.com', '.notify.windows.com', '.push.apple.com'];
 
 /** The server later POSTs to this address, so only real browser push services are accepted. */
 function parseEndpoint(raw: unknown): string {
   if (typeof raw !== 'string' || raw.length > MAX_ENDPOINT || !URL.canParse(raw)) throw bad('Invalid push endpoint');
   const url = new URL(raw);
-  const known = PUSH_DOMAINS.some((d) => url.hostname.endsWith(d));
+  const known = PUSH_HOSTS.includes(url.hostname) || PUSH_DOMAINS.some((d) => url.hostname.endsWith(d));
   if (url.protocol !== 'https:' || url.port || url.username || url.password || !known) throw bad('Unknown push service');
   return url.href;
 }
@@ -50,11 +57,23 @@ async function loadKeys(db: Db): Promise<VapidKeys> {
   return JSON.parse(row!.value) as VapidKeys;
 }
 
+/** The library's own timeout only covers a silent socket, not a server that trickles its answer. */
+async function withTimeout(work: Promise<unknown>): Promise<void> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    await Promise.race([work, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('Push timed out')), TIMEOUT_MS); })]);
+  } finally { clearTimeout(timer); }
+}
+
 export async function createPush({ db, config, send }: { db: Db; config: Pick<Config, 'vapidSubject'>; send?: PushSender }): Promise<Push> {
   const keys = await loadKeys(db);
   const deliver: PushSender = send ?? ((subscription, payload) => sendNotification(subscription, payload, {
     vapidDetails: { subject: config.vapidSubject, ...keys }, TTL: TTL_SECONDS, urgency: 'high', timeout: TIMEOUT_MS,
   }));
+
+  /** Failures in a row per endpoint; 0 means the last send worked, missing means never tried since boot. */
+  const strikes = new Map<string, number>();
+  let warnedAboutKeys = false;
 
   return {
     publicKey: keys.publicKey,
@@ -81,8 +100,12 @@ export async function createPush({ db, config, send }: { db: Db; config: Pick<Co
 
     async onBall(ball) {
       if (!ball.wicket) return;
-      const queue = await db.query<{ payload: PushSubscription }>('SELECT payload FROM push_subscriptions WHERE match_id = $1', [ball.matchId]);
+      const queue = await db.query<{ endpoint: string; payload: PushSubscription }>(
+        'SELECT endpoint, payload FROM push_subscriptions WHERE match_id = $1', [ball.matchId]);
       if (queue.length === 0) return;
+      // Popped from the end: known good first, then untried, then failing ones, which may run out of time.
+      const doubt = (endpoint: string) => strikes.get(endpoint) ?? 0.5;
+      queue.sort((a, b) => doubt(b.endpoint) - doubt(a.endpoint));
       const { score, wicket } = ball;
       const payload = JSON.stringify({
         title: `Wicket! ${wicket.playerOut} ${wicket.kind}`,
@@ -90,21 +113,57 @@ export async function createPush({ db, config, send }: { db: Db; config: Pick<Co
         url: `/?match=${encodeURIComponent(ball.matchId)}`,
         tag: `wicket-${ball.matchId}`,
       });
-      let failed = 0;
+      const total = queue.length;
+      const deadline = Date.now() + FANOUT_MS;
+      const gone: string[] = [];
+      const unreachable: string[] = [];
+      const refused: string[] = [];
+      const acceptedBy = new Set<string>();
+      let delivered = 0;
+      let answered = false;
       const worker = async (): Promise<void> => {
-        for (let next = queue.pop(); next; next = queue.pop()) {
+        while (Date.now() < deadline) {
+          const next = queue.pop();
+          if (!next) return;
+          const { endpoint } = next;
           try {
-            await deliver(next.payload, payload);
+            await withTimeout(deliver(next.payload, payload));
+            strikes.set(endpoint, 0);
+            acceptedBy.add(new URL(endpoint).hostname);
+            answered = true;
+            delivered++;
           } catch (err) {
             const status = (err as { statusCode?: number }).statusCode;
-            if (status === 404 || status === 410) {
-              await db.query('DELETE FROM push_subscriptions WHERE endpoint = $1', [next.payload.endpoint]);
-            } else failed++;
+            if (status === undefined) { unreachable.push(endpoint); continue; }
+            answered = true;
+            if (status === 401 || status === 403) refused.push(endpoint);
+            else if (status >= 400 && status < 500 && !RETRYABLE.has(status)) gone.push(endpoint);
+            else strikes.delete(endpoint);
           }
         }
       };
-      await Promise.all(Array.from({ length: Math.min(CONCURRENCY, queue.length) }, worker));
-      if (failed > 0) console.error(`push: ${failed} notifications failed for ${ball.matchId}`);
+      await Promise.all(Array.from({ length: Math.min(CONCURRENCY, total) }, worker));
+
+      const strike = (endpoint: string): void => {
+        const count = (strikes.get(endpoint) ?? 0) + 1;
+        strikes.set(endpoint, count);
+        if (count >= MAX_STRIKES) gone.push(endpoint);
+      };
+      // If nobody answered, the fault is probably our own network: blaming the rows would wipe every real fan.
+      if (answered) unreachable.forEach(strike);
+      for (const endpoint of refused) {
+        // The same service took our keys for someone else, so this subscription is the problem, not the keys.
+        if (acceptedBy.has(new URL(endpoint).hostname)) strike(endpoint);
+        else if (!warnedAboutKeys) {
+          warnedAboutKeys = true;
+          console.error(`push: ${new URL(endpoint).hostname} refused our VAPID keys or subject; subscriptions kept`);
+        }
+      }
+      if (gone.length > 0) {
+        await db.query('DELETE FROM push_subscriptions WHERE endpoint = ANY($1::text[])', [gone]);
+        for (const endpoint of gone) strikes.delete(endpoint);
+      }
+      if (delivered < total) console.warn(`push: ${delivered}/${total} delivered for ${ball.matchId}, ${gone.length} removed, ${queue.length} out of time`);
     },
   };
 }
