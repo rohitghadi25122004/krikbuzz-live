@@ -1,0 +1,110 @@
+import { ECDH } from 'node:crypto';
+import { generateVAPIDKeys, sendNotification } from 'web-push';
+import type { PushSubscription, VapidKeys } from 'web-push';
+import { HttpError } from '../errors.ts';
+import type { Config, Db, Push } from '../types.ts';
+
+const SETTINGS_KEY = 'vapid';
+const CONCURRENCY = 20;
+const TTL_SECONDS = 60;
+const TIMEOUT_MS = 5000;
+const MAX_PER_USER = 10;
+const MAX_ENDPOINT = 2048;
+
+/** Rejects with an error carrying `statusCode` when the push service refuses. */
+export type PushSender = (subscription: PushSubscription, payload: string) => Promise<unknown>;
+
+function bad(message: string): HttpError { return new HttpError(400, 'bad_request', message); }
+
+const PUSH_DOMAINS = ['.googleapis.com', '.push.services.mozilla.com', '.notify.windows.com', '.push.apple.com'];
+
+/** The server later POSTs to this address, so only real browser push services are accepted. */
+function parseEndpoint(raw: unknown): string {
+  if (typeof raw !== 'string' || raw.length > MAX_ENDPOINT || !URL.canParse(raw)) throw bad('Invalid push endpoint');
+  const url = new URL(raw);
+  const known = PUSH_DOMAINS.some((d) => url.hostname.endsWith(d));
+  if (url.protocol !== 'https:' || url.port || url.username || url.password || !known) throw bad('Unknown push service');
+  return url.href;
+}
+
+function parseSubscription(raw: unknown): PushSubscription {
+  const sub = (raw ?? {}) as { endpoint?: unknown; keys?: { p256dh?: unknown; auth?: unknown } | null };
+  const endpoint = parseEndpoint(sub.endpoint);
+  const { p256dh, auth } = sub.keys ?? {};
+  if (typeof p256dh !== 'string' || typeof auth !== 'string') throw bad('Subscription keys are missing');
+  const key = Buffer.from(p256dh, 'base64url');
+  if (key.length !== 65 || Buffer.from(auth, 'base64url').length !== 16) throw bad('Subscription keys are invalid');
+  try { ECDH.convertKey(key, 'prime256v1'); } catch { throw bad('Subscription keys are invalid'); }
+  return { endpoint, keys: { p256dh, auth } };
+}
+
+/** Several instances may boot at once: the first insert wins and everyone reads that one back. */
+async function loadKeys(db: Db): Promise<VapidKeys> {
+  const read = () => db.query<{ value: string }>('SELECT value FROM settings WHERE key = $1', [SETTINGS_KEY]);
+  let [row] = await read();
+  if (!row) {
+    await db.query('INSERT INTO settings (key, value) VALUES ($1, $2) ON CONFLICT (key) DO NOTHING',
+      [SETTINGS_KEY, JSON.stringify(generateVAPIDKeys())]);
+    [row] = await read();
+  }
+  return JSON.parse(row!.value) as VapidKeys;
+}
+
+export async function createPush({ db, config, send }: { db: Db; config: Pick<Config, 'vapidSubject'>; send?: PushSender }): Promise<Push> {
+  const keys = await loadKeys(db);
+  const deliver: PushSender = send ?? ((subscription, payload) => sendNotification(subscription, payload, {
+    vapidDetails: { subject: config.vapidSubject, ...keys }, TTL: TTL_SECONDS, urgency: 'high', timeout: TIMEOUT_MS,
+  }));
+
+  return {
+    publicKey: keys.publicKey,
+
+    async subscribe(matchId, userId, raw) {
+      const sub = parseSubscription(raw);
+      const [match] = await db.query('SELECT 1 AS x FROM matches WHERE id = $1', [matchId]);
+      if (!match) throw new HttpError(404, 'not_found', 'Match not found');
+      await db.query(
+        `INSERT INTO push_subscriptions (endpoint, user_id, match_id, payload) VALUES ($1, $2, $3, $4::jsonb)
+         ON CONFLICT (endpoint) DO UPDATE SET user_id = excluded.user_id, match_id = excluded.match_id,
+           payload = excluded.payload, created_at = now()`, [sub.endpoint, userId, matchId, JSON.stringify(sub)]);
+      // Keeps one account from making us send to thousands of made-up endpoints.
+      if (userId) {
+        await db.query(
+          `DELETE FROM push_subscriptions WHERE user_id = $1 AND endpoint NOT IN
+             (SELECT endpoint FROM push_subscriptions WHERE user_id = $1 ORDER BY created_at DESC LIMIT ${MAX_PER_USER})`, [userId]);
+      }
+    },
+
+    async unsubscribe(endpoint) {
+      await db.query('DELETE FROM push_subscriptions WHERE endpoint = $1', [parseEndpoint(endpoint)]);
+    },
+
+    async onBall(ball) {
+      if (!ball.wicket) return;
+      const queue = await db.query<{ payload: PushSubscription }>('SELECT payload FROM push_subscriptions WHERE match_id = $1', [ball.matchId]);
+      if (queue.length === 0) return;
+      const { score, wicket } = ball;
+      const payload = JSON.stringify({
+        title: `Wicket! ${wicket.playerOut} ${wicket.kind}`,
+        body: `${ball.battingTeam} ${score.runs}/${score.wickets} (${score.overs} ov)`,
+        url: `/?match=${encodeURIComponent(ball.matchId)}`,
+        tag: `wicket-${ball.matchId}`,
+      });
+      let failed = 0;
+      const worker = async (): Promise<void> => {
+        for (let next = queue.pop(); next; next = queue.pop()) {
+          try {
+            await deliver(next.payload, payload);
+          } catch (err) {
+            const status = (err as { statusCode?: number }).statusCode;
+            if (status === 404 || status === 410) {
+              await db.query('DELETE FROM push_subscriptions WHERE endpoint = $1', [next.payload.endpoint]);
+            } else failed++;
+          }
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(CONCURRENCY, queue.length) }, worker));
+      if (failed > 0) console.error(`push: ${failed} notifications failed for ${ball.matchId}`);
+    },
+  };
+}
