@@ -22,6 +22,8 @@ export function providersFromEnv(env: NodeJS.ProcessEnv): LlmProviderConfig[] {
   };
   add('groq', GROQ_URL, 'GROQ_API_KEY', 'GROQ_MODEL', 'openai/gpt-oss-20b');
   add('gemini', GEMINI_URL, 'GEMINI_API_KEY', 'GEMINI_MODEL', 'gemini-3.5-flash-lite');
+  // Models are overloaded one at a time, so a second one on the same key covers most 503s.
+  add('gemini-backup', GEMINI_URL, 'GEMINI_API_KEY', 'GEMINI_BACKUP_MODEL', 'gemini-3.1-flash-lite');
   // A router that picks whichever free model is up, so there is no model name to go stale.
   add('openrouter', OPENROUTER_URL, 'OPENROUTER_API_KEY', 'OPENROUTER_MODEL', 'openrouter/free');
   // A local server may need no key, so only the address and the model are required.
@@ -42,7 +44,7 @@ function retryAfterMs(header: string | null): number {
 function effort(p: LlmProviderConfig): { reasoning_effort?: string } {
   // Sent only where the model is known to take it: elsewhere an unknown field can be a 400.
   if (p.model.includes('gpt-oss')) return { reasoning_effort: 'low' };
-  if (p.name === 'gemini' && /flash-lite|helium/.test(p.model)) return { reasoning_effort: 'minimal' };
+  if (p.name.startsWith('gemini') && /flash-lite|helium/.test(p.model)) return { reasoning_effort: 'minimal' };
   return {};
 }
 

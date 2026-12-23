@@ -36,8 +36,13 @@ describe('providersFromEnv', () => {
   });
   it('lists providers in order with defaults and overrides', () => {
     const list = providersFromEnv({ OPENROUTER_API_KEY: 'c', GEMINI_API_KEY: 'b', GEMINI_MODEL: 'other', GROQ_API_KEY: 'a', LLM_BASE_URL: 'http://localhost:1234/v1/', LLM_MODEL: 'local' });
-    expect(list.map((p) => [p.name, p.apiKey, p.model])).toEqual([['groq', 'a', 'openai/gpt-oss-20b'], ['gemini', 'b', 'other'], ['openrouter', 'c', 'openrouter/free'], ['custom', '', 'local']]);
-    expect(list[3]!.baseUrl).toBe('http://localhost:1234/v1');
+    expect(list.map((p) => [p.name, p.apiKey, p.model])).toEqual([['groq', 'a', 'openai/gpt-oss-20b'], ['gemini', 'b', 'other'], ['gemini-backup', 'b', 'gemini-3.1-flash-lite'], ['openrouter', 'c', 'openrouter/free'], ['custom', '', 'local']]);
+    expect(list[4]!.baseUrl).toBe('http://localhost:1234/v1');
+  });
+  it('does not count the backup Gemini model as extra quota', () => {
+    const providers = providersFromEnv({ GEMINI_API_KEY: 'b' });
+    expect(providers).toHaveLength(2);
+    expect(budgetLimits(providers, {})).toEqual({ perMinute: 15, perDay: 500 });
   });
   it('ignores a custom address without a model', () => { expect(providersFromEnv({ LLM_BASE_URL: 'http://x' })).toEqual([]); });
 });

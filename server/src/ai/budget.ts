@@ -11,7 +11,10 @@ const SHARE: Record<LlmPurpose, number> = { commentary: 0.55, moderation: 0.25, 
  * Google shows Gemini's only inside AI Studio, so that row is a cautious guess: set LLM_MAX_PER_DAY to the real one.
  */
 const FREE_TIER: Record<string, BudgetLimits> = {
-  groq: { perMinute: 10, perDay: 100 }, gemini: { perMinute: 15, perDay: 500 }, openrouter: { perMinute: 20, perDay: 50 }, custom: { perMinute: 30, perDay: 10_000 },
+  groq: { perMinute: 10, perDay: 100 }, gemini: { perMinute: 15, perDay: 500 },
+  // Same key as gemini, so it adds nothing to the total.
+  'gemini-backup': { perMinute: 0, perDay: 0 },
+  openrouter: { perMinute: 20, perDay: 50 }, custom: { perMinute: 30, perDay: 10_000 },
 };
 
 export function budgetLimits(providers: { name: string }[], env: NodeJS.ProcessEnv): BudgetLimits {

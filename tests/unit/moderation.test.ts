@@ -75,7 +75,7 @@ describe('moderation with a model', () => {
     await createModerator({ llm: fake(async (o) => { seen = o; return ''; }) }).check(text);
     expect(JSON.parse(seen!.user)).toEqual({ message: text });
     expect(seen!.system).not.toContain('nice');
-    expect(seen!.timeoutMs).toBe(1500);
+    expect(seen!.timeoutMs).toBe(2500);
   });
   it.each(['junk', '', '{"allowed":"no"}', '{"allowed":false}', '{"allowed":false,"category":"boring"}', '[]', '{"allowed":false,"category":"toString"}'])('ignores a malformed verdict: %s', async (reply) => {
     expect(await createModerator({ llm: fake(async () => reply) }).check('great over')).toEqual({ allowed: true, reason: null, by: 'rules' });
@@ -84,6 +84,6 @@ describe('moderation with a model', () => {
     expect((await createModerator({ llm: fake(async () => { throw new Error('429'); }) }).check('great over')).by).toBe('rules');
     const t0 = Date.now();
     expect(await createModerator({ llm: fake(() => new Promise(() => {})) }).check('great over')).toEqual({ allowed: true, reason: null, by: 'rules' });
-    expect(Date.now() - t0).toBeLessThan(2500);
+    expect(Date.now() - t0).toBeLessThan(3500);
   });
 });

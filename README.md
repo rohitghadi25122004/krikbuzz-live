@@ -34,7 +34,7 @@ All optional. Copy `.env.example` to `.env`, or set them in the environment.
 | `OVERS` | `20` | Overs per innings |
 | `KEEP_GAMES` | `10` | Old demo games to keep |
 | `AUTO_START` | `1` | `0` starts the server without bowling |
-| `GROQ_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY` | none | AI providers, tried in this order; each has an optional `*_MODEL` |
+| `GROQ_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY` | none | AI providers, tried in this order; each has an optional `*_MODEL`. Gemini also has `GEMINI_BACKUP_MODEL`, used when the first model is overloaded |
 | `LLM_BASE_URL`, `LLM_MODEL`, `LLM_API_KEY` | none | Any other OpenAI-compatible server |
 | `VAPID_SUBJECT` | `mailto:admin@example.com` | Contact address given to push services |
 | `LLM_MAX_PER_MINUTE`, `LLM_MAX_PER_DAY` | per provider; Gemini 15 and 500 | Most AI calls each server makes. Gemini's 500 is a cautious guess: use your real limit from AI Studio |

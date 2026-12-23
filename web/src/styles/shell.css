@@ -107,6 +107,9 @@ td.big { font-weight: 700 !important; }
   flex: none; display: inline-grid; place-items: center; width: 32px; height: 32px; border: 2px solid var(--ink-2); border-radius: 50%;
   font-family: var(--font-num); font-size: 1.0625rem; line-height: 1; font-weight: 700; font-variant-numeric: tabular-nums;
 }
+/* Without this a dot ball, which has no text, sits on a different baseline from the rest. */
+.over-balls > li { display: flex; }
+.mark-dot { place-content: center; }
 .mark-dot::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: var(--ink-2); }
 .mark-four { border: 0; border-radius: 3px; background: var(--four); color: var(--mark-ink); }
 .mark-six { border: 0; border-radius: 0; background: var(--six); color: var(--mark-ink); clip-path: polygon(25% 3%, 75% 3%, 100% 50%, 75% 97%, 25% 97%, 0 50%); }

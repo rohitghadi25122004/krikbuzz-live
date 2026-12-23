@@ -13,7 +13,8 @@ const REASONS: Record<Category, string> = {
   sexual: 'Sexual messages are not allowed here.',
 };
 
-const AI_TIMEOUT_MS = 1500;
+/** Usually under 1 s. The rest is for asking a second provider when the first is overloaded. */
+const AI_TIMEOUT_MS = 2500;
 const L = '(?<![\\p{L}\\p{M}\\p{N}])';
 const R = '(?![\\p{L}\\p{M}\\p{N}])';
 
