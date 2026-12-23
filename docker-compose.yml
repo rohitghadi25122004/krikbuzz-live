@@ -1,0 +1,49 @@
+# Two app instances behind a proxy, sharing Postgres and Redis. Open http://localhost:8080
+x-app: &app
+  build: .
+  environment:
+    DATABASE_URL: postgres://krikbuzz:krikbuzz@db:5432/krikbuzz
+    REDIS_URL: redis://redis:6379
+    TRUST_PROXY: "1"
+    # Left empty, the first instance creates one and keeps it in the shared database.
+    JWT_SECRET: ${JWT_SECRET:-}
+    ADMIN_EMAIL: ${ADMIN_EMAIL:-}
+    ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+    GROQ_API_KEY: ${GROQ_API_KEY:-}
+    GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+    OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+    # Counted by each instance separately.
+    LLM_MAX_PER_MINUTE: ${LLM_MAX_PER_MINUTE:-}
+    LLM_MAX_PER_DAY: ${LLM_MAX_PER_DAY:-}
+  depends_on:
+    db: { condition: service_healthy }
+    redis: { condition: service_healthy }
+  restart: unless-stopped
+
+services:
+  app1: *app
+  app2: *app
+
+  proxy:
+    image: caddy:2-alpine
+    command: caddy reverse-proxy --from :8080 --to app1:3000 --to app2:3000
+    ports: ["8080:8080"]
+    depends_on:
+      app1: { condition: service_healthy }
+      app2: { condition: service_healthy }
+
+  # Ports are bound to this machine only, so tests/load/two-instances.ts can use them.
+  db:
+    image: postgres:18-alpine
+    environment: { POSTGRES_USER: krikbuzz, POSTGRES_PASSWORD: krikbuzz, POSTGRES_DB: krikbuzz }
+    ports: ["127.0.0.1:5432:5432"]
+    volumes: ["db:/var/lib/postgresql"]
+    healthcheck: { test: ["CMD-SHELL", "pg_isready -U krikbuzz"], interval: 2s, timeout: 3s, retries: 20 }
+
+  redis:
+    image: redis:8-alpine
+    ports: ["127.0.0.1:6379:6379"]
+    healthcheck: { test: ["CMD", "redis-cli", "ping"], interval: 2s, timeout: 3s, retries: 20 }
+
+volumes:
+  db:
