@@ -1,0 +1,18 @@
+/* Look: a floodlit ground at night and a printed scorecard by day. Pitch green + cricket-ball red; no gradients, no glass. */
+:root {
+  --bg: #f4f3ec; --surface: #fffefa; --raised: #ffffff; --ink: #17201a; --ink-2: #4c574f; --line: #d9d8cc;
+  --pitch: #0f5b3a; --pitch-ink: #ffffff; --ball: #b3201f; --ball-ink: #ffffff; --four: #1d5fa8; --six: #7a3fa0; --gold: #8a5a00;
+  --focus: #1d5fa8; --radius: 10px; --radius-s: 6px;
+  --s1: 4px; --s2: 8px; --s3: 12px; --s4: 16px; --s5: 24px; --s6: 32px;
+  --font: 'Segoe UI', system-ui, -apple-system, Roboto, sans-serif;
+  --font-num: 'Bahnschrift', 'Roboto Condensed', 'Arial Narrow', var(--font);
+  --t-xs: .75rem; --t-s: .875rem; --t-m: 1rem; --t-l: 1.25rem; --t-xl: 1.75rem; --t-score: clamp(2.75rem, 14vw, 4.5rem);
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0d1410; --surface: #151e18; --raised: #1c2720; --ink: #eef2ea; --ink-2: #a9b5ab; --line: #2b382f;
+    --pitch: #37a871; --pitch-ink: #06140c; --ball: #f0675f; --ball-ink: #1a0504; --four: #7db4f0; --six: #c79ae6; --gold: #e2b045;
+    --focus: #7db4f0; color-scheme: dark;
+  }
+}
