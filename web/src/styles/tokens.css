@@ -5,14 +5,18 @@
   --focus: #1d5fa8; --radius: 10px; --radius-s: 6px;
   --s1: 4px; --s2: 8px; --s3: 12px; --s4: 16px; --s5: 24px; --s6: 32px;
   --font: 'Segoe UI', system-ui, -apple-system, Roboto, sans-serif;
-  --font-num: 'Bahnschrift', 'Roboto Condensed', 'Arial Narrow', var(--font);
-  --t-xs: .75rem; --t-s: .875rem; --t-m: 1rem; --t-l: 1.25rem; --t-xl: 1.75rem; --t-score: clamp(2.75rem, 14vw, 4.5rem);
+  --font-num: 'Bahnschrift', 'Avenir Next Condensed', 'Roboto Condensed', 'sans-serif-condensed', 'Arial Narrow', var(--font);
+  --t-xs: .75rem; --t-s: .875rem; --t-m: 1rem; --t-l: 1.25rem; --t-xl: 1.75rem; --t-score: clamp(3.5rem, 20vw, 6.5rem);
+  /* The scoreboard itself: painted green boards with white figures. */
+  --board: #0f4a30; --board-ink: #ffffff; --board-ink-2: #c4dccf; --board-line: #3b6d55;
+  --mark-ink: #ffffff;
   color-scheme: light;
 }
 @media (prefers-color-scheme: dark) {
   :root {
     --bg: #0d1410; --surface: #151e18; --raised: #1c2720; --ink: #eef2ea; --ink-2: #a9b5ab; --line: #2b382f;
     --pitch: #37a871; --pitch-ink: #06140c; --ball: #f0675f; --ball-ink: #1a0504; --four: #7db4f0; --six: #c79ae6; --gold: #e2b045;
-    --focus: #7db4f0; color-scheme: dark;
+    --board: #13271c; --board-ink: #f4f7f1; --board-ink-2: #a9bfb1; --board-line: #31503f;
+    --mark-ink: #0b1220; --focus: #7db4f0; color-scheme: dark;
   }
 }
