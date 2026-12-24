@@ -71,7 +71,7 @@ Always `{error, code}`, except the health check: `error` is for people, `code` f
 | 401 | `unauthorized` (missing, expired or altered token), `bad_credentials` |
 | 403 | `forbidden` |
 | 404 | `not_found`, `match_not_found` |
-| 409 | `email_taken`, `over_locked`, `already_predicted`, `always_live`, `not_live`, `match_complete` |
+| 409 | `email_taken`, `over_locked`, `endpoint_taken`, `already_predicted`, `always_live`, `not_live`, `match_complete` |
 | 413 | `body_too_large` (over 16 KB) |
 | 422 | `blocked` (abusive chat message or name) |
 | 429 | `rate_limited`, with a `Retry-After` header in seconds |

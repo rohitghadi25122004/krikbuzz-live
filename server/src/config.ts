@@ -3,6 +3,9 @@ import { fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
 import type { Config } from './types.ts';
 import { providersFromEnv } from './ai/llm.ts';
+import { isPasswordLength } from './services/auth.ts';
+
+const MIN_SECRET = 32;
 
 const ROOT = fileURLToPath(new URL('../../', import.meta.url));
 
@@ -30,14 +33,20 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   };
   const dataDir = text('DATA_DIR') ?? './data/pg';
 
+  // Anyone who guesses the secret can sign in as the admin, so a weak one must not go unnoticed.
+  const jwtSecret = text('JWT_SECRET');
+  if (jwtSecret !== null && jwtSecret.length < MIN_SECRET) {
+    throw new Error(`JWT_SECRET must be at least ${MIN_SECRET} characters. Leave it empty to have a strong one made and kept in the database.`);
+  }
+  const adminEmail = text('ADMIN_EMAIL'), adminPassword = text('ADMIN_PASSWORD');
+  if (adminEmail && adminPassword && !isPasswordLength(adminPassword)) throw new Error('ADMIN_PASSWORD must be 8 to 128 characters.');
+
   return {
     port: int('PORT', 3000, 0, 65535),
     databaseUrl: text('DATABASE_URL'),
     dataDir: dataDir.startsWith('memory://') ? dataDir : resolve(ROOT, dataDir),
     redisUrl: text('REDIS_URL'),
-    jwtSecret: text('JWT_SECRET'),
-    adminEmail: text('ADMIN_EMAIL'),
-    adminPassword: text('ADMIN_PASSWORD'),
+    jwtSecret, adminEmail, adminPassword,
     ballIntervalMs: int('BALL_INTERVAL_MS', 2500, 100, 3000),
     oversPerInnings: int('OVERS', 20, 1, 50),
     keepGames: int('KEEP_GAMES', 10, 1, 100_000),

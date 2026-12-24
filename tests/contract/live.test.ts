@@ -121,6 +121,7 @@ describe('live feed', () => {
 
   it('closes an unknown match with 4404 and a bad since with 4400', async () => {
     expect(await t.feed(0, 'nope').closed).toBe(4404);
+    expect(await t.feed(0, 'demo\0').closed).toBe(4404);
     for (const since of ['abc', '-1', '1.5']) expect(await t.feed(since).closed, `since=${since}`).toBe(4400);
   }, LONG);
 });

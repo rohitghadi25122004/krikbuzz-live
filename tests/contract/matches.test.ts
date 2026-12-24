@@ -90,6 +90,14 @@ describe('error shapes', () => {
     expectError(await t.http('GET', '/api/no-such-thing'), 404);
   });
 
+  it.each([
+    ['GET', '/api/matches/%00'], ['GET', '/api/matches/demo%00/balls'], ['GET', '/api/matches/%00/chat'],
+    ['POST', '/api/auth/login', { email: 'a\0b@example.com', password: 'password-1' }],
+    ['POST', '/api/auth/signup', { email: 'a\0b@example.com', password: 'password-1', name: 'Null' }],
+  ])('a null character in %s %s is a JSON 400', async (method, path, body?: unknown) => {
+    expectError(await t.http(method, path, body), 400);
+  });
+
   it('malformed JSON is a JSON 400', async () => {
     expectError(await t.http('POST', '/api/auth/login', '{"email":'), 400);
   });

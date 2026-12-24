@@ -43,7 +43,7 @@ beforeAll(async () => {
   await pg.exec(readFileSync(new URL('../../server/src/db/schema.sql', import.meta.url), 'utf8'));
   const query: Db['query'] = async <T>(sql: string, params?: unknown[]) => (await pg.query<T>(sql, params)).rows;
   db = { query, tx: (fn) => fn({ query }), close: () => pg.close() };
-  await db.query("INSERT INTO users (id, email, name, password_hash) VALUES ('u1', 'u1@secret.test', 'Fan One', 'x')");
+  await db.query("INSERT INTO users (id, email, name, password_hash) VALUES ('u1', 'u1@secret.test', 'Fan One', 'x'), ('u2', 'u2@secret.test', 'Fan Two', 'x')");
   await db.query("INSERT INTO matches (id, title, overs, teams) VALUES ('demo', 'Demo', 20, '[]'), ('final', 'Final', 20, '[]')");
 });
 afterAll(() => pg.close());
@@ -105,8 +105,20 @@ describe('subscribe', () => {
     for (let i = 10; i < 22; i++) await push.subscribe(M, 'u1', subFor(fcm(i)));
     await push.subscribe('final', 'u1', subFor(fcm(21)));
     expect(await endpoints()).toEqual(Array.from({ length: 10 }, (_, i) => fcm(i + 12)));
-    await push.unsubscribe(fcm(21));
+    await push.unsubscribe('u1', fcm(21));
     expect(await endpoints()).toHaveLength(9);
+  });
+
+  it('does not let someone who only knows the address remove it or take it over', async () => {
+    const owner = async () => (await db.query<{ user_id: string }>('SELECT user_id FROM push_subscriptions'))[0]?.user_id;
+    await push.subscribe(M, 'u1', subFor(fcm('a')));
+    await push.unsubscribe('u2', fcm('a'));
+    const otherKeys = { ...keys, auth: randomBytes(16).toString('base64url') };
+    await expect(push.subscribe(M, 'u2', { endpoint: fcm('a'), keys: otherKeys })).rejects.toMatchObject({ status: 409 });
+    expect(await owner()).toBe('u1');
+    // The same browser with another account signed in holds the same keys.
+    await push.subscribe(M, 'u2', subFor(fcm('a')));
+    expect(await owner()).toBe('u2');
   });
 });
 

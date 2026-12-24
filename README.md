@@ -28,8 +28,8 @@ All optional. Copy `.env.example` to `.env`, or set them in the environment.
 | `DATABASE_URL` | embedded database | Postgres address |
 | `DATA_DIR` | `./data/pg` | Where the embedded database lives |
 | `REDIS_URL` | none | Needed only for more than one instance |
-| `JWT_SECRET` | generated, kept in the database | Signs login tokens |
-| `ADMIN_EMAIL`, `ADMIN_PASSWORD` | none | Creates the admin account at start |
+| `JWT_SECRET` | generated, kept in the database | Signs login tokens; at least 32 characters, or the server will not start |
+| `ADMIN_EMAIL`, `ADMIN_PASSWORD` | none | Creates the admin account at start; the password must be 8 to 128 characters |
 | `BALL_INTERVAL_MS` | `2500` | Time between balls, 100 to 3000 |
 | `OVERS` | `20` | Overs per innings |
 | `KEEP_GAMES` | `10` | Old demo games to keep |

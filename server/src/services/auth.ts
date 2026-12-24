@@ -108,6 +108,8 @@ async function seedAdmin(db: Db, emailRaw: string, password: string): Promise<vo
     [randomUUID(), email, await hashPassword(password)]);
 }
 
+export const isPasswordLength = (password: string): boolean => password.length >= 8 && password.length <= 128;
+
 const invalid = (message: string): HttpError => new HttpError(400, 'invalid_input', message);
 
 const LEET: Record<string, string> = { 0: 'o', 1: 'i', 3: 'e', 4: 'a', 5: 's', '@': 'a', $: 's', '!': 'i' };
@@ -128,8 +130,8 @@ export function validateSignup(body: { email?: unknown; password?: unknown; name
   }
   const email = normalizeEmail(emailRaw);
   const name = nameRaw.replace(/[\p{Cc}\p{Cf}]/gu, '').replace(/\s+/g, ' ').trim();
-  if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw invalid('Enter a valid email address.');
-  if (password.length < 8 || password.length > 128) throw invalid('Password must be 8 to 128 characters.');
+  if (email.length > 254 || /[\p{Cc}\p{Cf}\p{Cs}]/u.test(email) || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw invalid('Enter a valid email address.');
+  if (!isPasswordLength(password)) throw invalid('Password must be 8 to 128 characters.');
   if (name.length < 1 || name.length > 40) throw invalid('Name must be 1 to 40 characters.');
   // Cyrillic and Greek have letters that look Latin, so a mix can imitate any name.
   if (/\p{Script=Latin}/u.test(name) && /[\p{Script=Cyrillic}\p{Script=Greek}]/u.test(name)) {

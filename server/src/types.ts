@@ -43,11 +43,14 @@ export interface Repo {
 }
 
 /** realtime/bus.ts: createBus(config): Promise<Bus>. In-process, or Redis pub/sub when redisUrl is set. */
-export interface Bus { publish(matchId: string, msg: ServerMessage): Promise<void>; subscribe(fn: (matchId: string, msg: ServerMessage) => void): void; close(): Promise<void> }
+export interface Bus { publish(matchId: string, msg: ServerMessage): Promise<void>; subscribe(fn: (matchId: string, msg: ServerMessage) => void): void; close(): Promise<void>;
+  /** Tells the other instances which matches have viewers here; repeat it, it is forgotten after a few seconds. Missing when there are none to tell. */
+  announceWatched?(matchIds: string[]): void;
+  /** True if another instance said so recently. */ watchedElsewhere?(matchId: string): boolean }
 /** realtime/rate-limit.ts: createRateLimiter(config): RateLimiter. Sliding window; memory, or Redis when set. */
 export interface RateLimiter { /** true if allowed (and recorded). */ hit(key: string, limit: number, windowMs: number): Promise<{ ok: boolean; retryAfterMs: number }>; close(): Promise<void> }
 /** realtime/hub.ts: createHub({repo, bus}): Hub. */
-export interface Hub { attach(server: Server): void; online(matchId: string): number; close(): Promise<void> }
+export interface Hub { attach(server: Server): void; /** Sockets on this instance. */ online(matchId: string): number; /** Is anyone watching, on any instance? */ isWatched(matchId: string): boolean; close(): Promise<void> }
 
 /** sim/runner.ts: createRunner({db, repo, bus, config}): Runner */
 export interface SimulateOptions { action?: 'start' | 'pause' | 'resume'; intervalMs?: number; /** Force the next delivery. */ next?: 'wicket' | 'four' | 'six' }
@@ -89,7 +92,7 @@ export interface Predictions {
 /** services/chat.ts: createChat({db, repo, bus, moderator, limiter}): Chat */
 export interface Chat { send(matchId: string, user: User, text: string): Promise<ChatMessage>; recent(matchId: string, limit?: number): Promise<ChatMessage[]> }
 /** services/push.ts: createPush({db, config}): Promise<Push>. VAPID keys kept in settings. */
-export interface Push { publicKey: string; subscribe(matchId: string, userId: string | null, sub: unknown): Promise<void>; unsubscribe(endpoint: string): Promise<void>; onBall(ball: Ball): Promise<void> }
+export interface Push { publicKey: string; subscribe(matchId: string, userId: string | null, sub: unknown): Promise<void>; unsubscribe(userId: string, endpoint: string): Promise<void>; onBall(ball: Ball): Promise<void> }
 /** services/auth.ts: createAuth({db, config}): Promise<Auth>. Seeds the admin from config. */
 export interface Auth { signup(b: { email: string; password: string; name: string }): Promise<{ token: string; user: User }>; login(b: { email: string; password: string }): Promise<{ token: string; user: User }>; verify(token: string): Promise<User | null> }
 

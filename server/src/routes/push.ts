@@ -15,7 +15,7 @@ export const pushRoutes: RouteFactory = ({ auth, push }) => {
   });
 
   router.delete('/matches/:id/push', requireAuth(auth), async (req, res) => {
-    await push.unsubscribe(req.body?.endpoint);
+    await push.unsubscribe(req.user!.id, req.body?.endpoint);
     res.json({ ok: true });
   });
 

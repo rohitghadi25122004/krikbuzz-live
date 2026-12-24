@@ -52,6 +52,9 @@ const securityHeaders: RequestHandler = (req, res, next) => {
   next();
 };
 
+/** Postgres refusing text it cannot hold, such as a null character: the request is at fault, not the server. */
+const BAD_TEXT = new Set(['22021', '22P05']);
+
 const errorHandler: ErrorRequestHandler = (err, req, res, next) => {
   if (res.headersSent) { next(err); return; }
   const send = (status: number, body: ApiError): void => { res.status(status).json(body); };
@@ -60,9 +63,10 @@ const errorHandler: ErrorRequestHandler = (err, req, res, next) => {
     send(err.status, { error: err.message, code: err.code });
     return;
   }
-  const { type, status } = (err ?? {}) as { type?: string; status?: number };
+  const { type, status, code } = (err ?? {}) as { type?: string; status?: number; code?: string };
   if (type === 'entity.parse.failed') send(400, { error: 'The request body is not valid JSON.', code: 'invalid_json' });
   else if (type === 'entity.too.large') send(413, { error: 'The request body is too large.', code: 'body_too_large' });
+  else if (code !== undefined && BAD_TEXT.has(code)) send(400, { error: 'The request contains characters that are not allowed.', code: 'bad_request' });
   else if (status !== undefined && status >= 400 && status < 500) send(status, { error: 'Bad request.', code: 'bad_request' });
   else {
     console.error(`[http] ${req.method} ${req.path} failed:`, err);
@@ -122,9 +126,8 @@ export async function createApp(
   const hub = createHub({ repo, bus, config });
   const runner = createRunner({ db, repo, bus, config });
   // AI calls are only worth spending while someone is connected.
-  const isWatched = (id: string): boolean => hub.online(id) > 0;
-  const commentator = createCommentator({ llm, repo, bus, isWatched });
-  const summarizer = createSummarizer({ llm, repo, bus, isWatched });
+  const commentator = createCommentator({ llm, repo, bus, isWatched: hub.isWatched });
+  const summarizer = createSummarizer({ llm, repo, bus, isWatched: hub.isWatched });
   const moderator = createModerator({ llm });
   const asker = createAsker({ llm, repo });
   const predictions = createPredictions({ db, repo, bus });

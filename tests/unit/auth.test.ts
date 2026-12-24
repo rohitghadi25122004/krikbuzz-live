@@ -65,7 +65,7 @@ describe('auth service', () => {
   it('rejects duplicates and bad input', async () => {
     await signup('dup@example.com');
     await expect(signup('DUP@example.com')).rejects.toMatchObject({ status: 409, code: 'email_taken' });
-    for (const bad of [{ email: 'nope' }, { password: 'short' }, { password: 'x'.repeat(129) }, { name: '  ' }, { name: 5 }, { email: undefined }]) {
+    for (const bad of [{ email: 'nope' }, { email: 'a\0b@example.com' }, { email: 'a\ud800@example.com' }, { password: 'short' }, { password: 'x'.repeat(129) }, { name: '  ' }, { name: 5 }, { email: undefined }]) {
       await expect(signup('ok@example.com', bad)).rejects.toMatchObject({ status: 400 });
     }
   });
@@ -266,6 +266,16 @@ describe('config', () => {
     expect([undefined, '', '0', 'false', '1', 'true', '2'].map(hops)).toEqual([0, 0, 0, 0, 1, 1, 2]);
     expect(() => hops('loopback')).toThrow('TRUST_PROXY');
     expect(loadConfig({}).keepGames).toBe(10);
+  });
+
+  it('refuses a secret or an admin password that is easy to guess', () => {
+    expect(() => loadConfig({ JWT_SECRET: 'x'.repeat(31) })).toThrow('JWT_SECRET');
+    expect(loadConfig({ JWT_SECRET: 'x'.repeat(32) }).jwtSecret).toHaveLength(32);
+    expect(loadConfig({ JWT_SECRET: '' }).jwtSecret).toBeNull();
+    const admin = (ADMIN_PASSWORD: string) => loadConfig({ ADMIN_EMAIL: 'boss@example.com', ADMIN_PASSWORD }).adminPassword;
+    expect(() => admin('short-1')).toThrow('ADMIN_PASSWORD');
+    expect(() => admin('x'.repeat(129))).toThrow('ADMIN_PASSWORD');
+    expect(admin('long-enough')).toBe('long-enough');
   });
 });
 

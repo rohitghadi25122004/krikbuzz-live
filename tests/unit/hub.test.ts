@@ -350,3 +350,23 @@ it('two instances over Redis: every client once; when Redis dies the DB fills in
   await expect.poll(() => clients.every((c) => c.seqs().at(-1) === 40), { timeout: 3000 }).toBe(true);
   for (const c of clients) expect(c.seqs()).toEqual(range(1, 40));
 });
+
+it('knows a match is watched when its only viewers are on another instance', async () => {
+  vi.spyOn(console, 'error').mockImplementation(() => {});
+  const redis = await startMiniRedis();
+  cleanup.push(() => redis.stop());
+  const buses = [await createBus({ redisUrl: redis.url }), await createBus({ redisUrl: redis.url })];
+  for (const bus of buses) cleanup.push(() => bus.close());
+  const a = await serve({ repo: fakeRepo(), bus: buses[0]!, announceMs: 20 });
+  const b = await serve({ repo: fakeRepo(), bus: buses[1]!, announceMs: 20 });
+  expect(a.hub.isWatched('demo')).toBe(false);
+  const fan = client(b.port);
+  await expect.poll(() => a.hub.isWatched('demo')).toBe(true);
+  expect([a.hub.online('demo'), a.hub.isWatched('final')]).toEqual([0, false]);
+  fan.ws.close();
+  await expect.poll(() => b.hub.isWatched('demo')).toBe(false);
+  // An instance that leaves, or dies, is forgotten after a few seconds.
+  await sleep(50);
+  vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 10_000);
+  expect(a.hub.isWatched('demo')).toBe(false);
+});

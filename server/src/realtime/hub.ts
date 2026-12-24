@@ -16,6 +16,8 @@ export interface HubOptions {
   dbPollMs?: number;
   pingMs?: number;
   presenceMs?: number;
+  /** How often to tell other instances which matches are watched here. */
+  announceMs?: number;
   /** A live client with more unsent bytes than this is dropped; it reconnects with `since`. */
   maxBufferedBytes?: number;
   /** Balls read, and held in memory, at a time while a client catches up. */
@@ -71,6 +73,7 @@ export function createHub(options: HubOptions): Hub {
   const dbPollMs = options.dbPollMs ?? ((bus as { remote?: boolean }).remote ? 2000 : 0);
   const pingMs = options.pingMs ?? 25_000;
   const presenceMs = options.presenceMs ?? 2000;
+  const announceMs = options.announceMs ?? 2000;
   const maxBufferedBytes = options.maxBufferedBytes ?? 1024 * 1024;
   const pageSize = options.pageSize ?? 500;
   const replayStallMs = options.replayStallMs ?? 30_000;
@@ -246,6 +249,8 @@ export function createHub(options: HubOptions): Hub {
     const since = params.get('since');
     if (overLimit(ws, req)) return refuse(ws, 4429, 'Too many connections from this address');
     if (!matchId) return refuse(ws, 4400, 'matchId is required');
+    // PostgreSQL text cannot hold a null character, so asking for one would be an error instead of "no such match".
+    if (matchId.includes('\0')) return refuse(ws, 4404, 'Unknown match');
     if (since !== null && !/^\d{1,9}$/.test(since)) return refuse(ws, 4400, 'since must be a whole number, 0 or more');
 
     let room = rooms.get(matchId);
@@ -266,6 +271,10 @@ export function createHub(options: HubOptions): Hub {
     }
   }, pingMs);
   pingTimer.unref();
+
+  // The instance that bowls also asks for the AI text, and its own viewers may all be on another instance.
+  const announceTimer = setInterval(() => { if (rooms.size > 0) bus.announceWatched?.([...rooms.keys()]); }, announceMs);
+  announceTimer.unref();
 
   /** Redis may lose messages; the DB never does. */
   async function repairFromDb() {
@@ -306,10 +315,12 @@ export function createHub(options: HubOptions): Hub {
       attached.push({ server, onUpgrade });
     },
     online: (matchId) => rooms.get(matchId)?.clients.size ?? 0,
+    isWatched: (matchId) => rooms.has(matchId) || (bus.watchedElsewhere?.(matchId) ?? false),
     async close() {
       if (closed) return;
       closed = true;
       clearInterval(pingTimer);
+      clearInterval(announceTimer);
       clearTimeout(pollTimer);
       for (const room of rooms.values()) if (room.presenceTimer) clearTimeout(room.presenceTimer);
       const sockets = [...wss.clients];

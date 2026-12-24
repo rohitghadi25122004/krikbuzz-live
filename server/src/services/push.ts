@@ -82,10 +82,15 @@ export async function createPush({ db, config, send }: { db: Db; config: Pick<Co
       const sub = parseSubscription(raw);
       const [match] = await db.query('SELECT 1 AS x FROM matches WHERE id = $1', [matchId]);
       if (!match) throw new HttpError(404, 'not_found', 'Match not found');
-      await db.query(
+      // Two people may share a browser, so the address can change hands, but only with the keys that browser holds:
+      // knowing the address alone must not be enough to take someone's alerts away.
+      const saved = await db.query(
         `INSERT INTO push_subscriptions (endpoint, user_id, match_id, payload) VALUES ($1, $2, $3, $4::jsonb)
          ON CONFLICT (endpoint) DO UPDATE SET user_id = excluded.user_id, match_id = excluded.match_id,
-           payload = excluded.payload, created_at = now()`, [sub.endpoint, userId, matchId, JSON.stringify(sub)]);
+           payload = excluded.payload, created_at = now()
+           WHERE push_subscriptions.user_id = excluded.user_id OR push_subscriptions.payload -> 'keys' = excluded.payload -> 'keys'
+         RETURNING endpoint`, [sub.endpoint, userId, matchId, JSON.stringify(sub)]);
+      if (saved.length === 0) throw new HttpError(409, 'endpoint_taken', 'These alerts belong to another account');
       // Keeps one account from making us send to thousands of made-up endpoints.
       if (userId) {
         await db.query(
@@ -94,8 +99,8 @@ export async function createPush({ db, config, send }: { db: Db; config: Pick<Co
       }
     },
 
-    async unsubscribe(endpoint) {
-      await db.query('DELETE FROM push_subscriptions WHERE endpoint = $1', [parseEndpoint(endpoint)]);
+    async unsubscribe(userId, endpoint) {
+      await db.query('DELETE FROM push_subscriptions WHERE endpoint = $1 AND user_id = $2', [parseEndpoint(endpoint), userId]);
     },
 
     async onBall(ball) {

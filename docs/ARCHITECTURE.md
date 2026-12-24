@@ -44,7 +44,7 @@ flowchart LR
 - **Redis is optional and may lose messages.** With Redis, each instance also compares its viewers with the database every 2 s and sends what they lack.
 - **Predictions lock in the database.** Storing a ball and accepting a prediction lock the same match row, so a prediction cannot slip in as the over starts. A unique key allows one per fan and over.
 - **AI is replaceable.** Any OpenAI-compatible provider works and several can be tried in order. Without one, or when a reply is late or wrong, built-in text is used and labelled `template`.
-- **AI calls have a budget.** Each instance has one, split between commentary (55%), moderation (25%), questions (14%) and summaries (6%), so commentary cannot use up what moderation needs. It is spent only while a fan is connected.
+- **AI calls have a budget.** Each instance has one, split between commentary (55%), moderation (25%), questions (14%) and summaries (6%), so commentary cannot use up what moderation needs. It is spent only while a fan is connected, to any instance: they tell each other over Redis which matches are watched.
 
 ## Data
 
